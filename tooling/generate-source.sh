@@ -269,6 +269,16 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
         } catch (e) { port.postMessage(base); }
         return;
       }
+      else if (m.cmd === 'probe' || m.cmd === 'rules' || m.cmd === 'rulesRemove') {
+        try {
+          browser.runtime.sendMessage({ cmd: 'ghostleaf-' + (m.cmd === 'rulesRemove' ? 'rules-remove' : m.cmd), site: m.site }).then(function (r) {
+            var out = r && typeof r === 'object' ? r : {};
+            out.rid = m.rid;
+            port.postMessage(out);
+          }, function () { port.postMessage({ rid: m.rid, error: true }); });
+        } catch (e) { port.postMessage({ rid: m.rid, error: true }); }
+        return;
+      }
       else if (m.cmd === 'findPage') {
         var found = false;
         try {
@@ -945,7 +955,7 @@ cat > android/app/src/main/assets/ghostleaf/manifest.json <<'GHOSTLEAF_EOF'
   "version": "2.0",
   "description": "Built-in privacy and page tools. No third-party add-ons or remote code.",
   "browser_specific_settings": { "gecko": { "id": "ghostleaf@ghostleaf.app" } },
-  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "<all_urls>"],
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "storage", "<all_urls>"],
   "background": {"scripts": ["blocked_hosts.js", "filters_data.js", "background.js"]},
   "content_scripts": [
     {
@@ -971,7 +981,7 @@ function normalizeTabConfig(input) {
   const cfg = input && typeof input === 'object' ? input : {};
   const categories = cfg.categories && typeof cfg.categories === 'object' ? cfg.categories : {};
   return {
-    categories: Object.assign(Object.fromEntries(categoryNames.map((key) => [key, categories[key] !== false])), { adult: categories.adult === true }),
+    categories: Object.assign(Object.fromEntries(categoryNames.map((key) => [key, categories[key] !== false])), { adult: categories.adult === true, learned: categories.learned !== false }),
     allow: Array.isArray(cfg.allow) ? cfg.allow.map(normalizeHost).filter(Boolean) : [],
     block: Array.isArray(cfg.block) ? cfg.block.map(normalizeHost).filter(Boolean) : []
   };
@@ -983,6 +993,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return Promise.resolve({ ok: true });
   }
   if (message.cmd === 'ghostleaf-stats') return Promise.resolve(statsFor(sender.tab.id));
+  if (message.cmd === 'ghostleaf-probe') return Promise.resolve(probeReport(sender.tab.id));
+  if (message.cmd === 'ghostleaf-rules') return Promise.resolve(rulesReport());
+  if (message.cmd === 'ghostleaf-rules-remove') return Promise.resolve(forgetSite(message.site));
   if (message.cmd === 'ghostleaf-cosmetic') {
     let pageHost = '';
     try { pageHost = new URL(sender.url || (sender.tab && sender.tab.url) || '').hostname.toLowerCase().replace(/\.$/, ''); } catch (_) { pageHost = ''; }
@@ -991,7 +1004,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
   return undefined;
 });
 if (browser.tabs && browser.tabs.onRemoved) {
-  browser.tabs.onRemoved.addListener((tabId) => { tabConfigs.delete(tabId); blockCounts.delete(tabId); });
+  browser.tabs.onRemoved.addListener((tabId) => { tabConfigs.delete(tabId); blockCounts.delete(tabId); probeSeen.delete(tabId); });
 }
 function hostMatches(host, domain) {
   return host === domain || host.endsWith('.' + domain);
@@ -1187,6 +1200,165 @@ function cosmeticCss(host) {
   return css;
 }
 if (typeof GHOSTLEAF_FILTERS !== 'undefined' && GHOSTLEAF_FILTERS) loadFilterData(GHOSTLEAF_FILTERS);
+// ---- Protected hosts, live tracker learning (Probe) and learned rules (Rules) ----
+// Protected hosts (banking, payments, government) are never blocked by learning.
+const PROTECTED_DOMAINS = new Set([
+  'onlinesbi.sbi', 'sbi.co.in', 'hdfcbank.com', 'icicibank.com', 'axisbank.com', 'kotak.com', 'paytm.com', 'phonepe.com',
+  'razorpay.com', 'npci.org.in', 'zerodha.com', 'groww.in', 'policybazaar.com', 'uidai.gov.in', 'incometax.gov.in',
+  'gst.gov.in', 'digilocker.gov.in', 'passportindia.gov.in', 'epfindia.gov.in', 'irctc.co.in', 'gov.in', 'nic.in'
+]);
+function isProtectedHost(host) {
+  const labels = host.split('.');
+  for (let k = 0; k < labels.length - 1; k++) {
+    if (PROTECTED_DOMAINS.has(labels.slice(k).join('.'))) return true;
+  }
+  return false;
+}
+// Shared infrastructure that sets cookies on many sites but is needed for pages to work. Never learned as a tracker.
+const LEARN_EXEMPT = new Set([
+  'google.com', 'gstatic.com', 'googleapis.com', 'googleusercontent.com', 'googlevideo.com', 'ggpht.com', 'youtube.com',
+  'youtube-nocookie.com', 'ytimg.com', 'recaptcha.net', 'hcaptcha.com', 'cloudflare.com', 'cloudflareinsights.com',
+  'jsdelivr.net', 'unpkg.com', 'cdnjs.com', 'bootstrapcdn.com', 'fontawesome.com', 'typekit.net', 'cloudfront.net',
+  'amazonaws.com', 'akamaihd.net', 'akamaized.net', 'fastly.net', 'fastlylb.net', 'paypal.com', 'paypalobjects.com',
+  'stripe.com', 'stripe.network', 'razorpay.com', 'paytm.com', 'phonepe.com', 'microsoft.com', 'microsoftonline.com',
+  'live.com', 'office.com', 'apple.com', 'icloud.com', 'github.com', 'githubusercontent.com', 'githubassets.com',
+  'wikimedia.org', 'wikipedia.org', 'vimeo.com', 'vimeocdn.com', 'twimg.com', 'fbcdn.net', 'gravatar.com', 'wp.com'
+]);
+const LEARN_THRESHOLD = 3;
+const LEARN_MAX_SITES = 6;
+const LEARN_BLOCK_TYPES = new Set(['script', 'image', 'imageset', 'xmlhttprequest', 'sub_frame', 'ping', 'beacon', 'object', 'other']);
+const SITE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const learnSeen = new Map();
+const probeSeen = new Map();
+let learnedSites = new Set();
+let forgottenSites = new Set();
+let learnTimer = null;
+function storageReady() {
+  return typeof browser !== 'undefined' && browser.storage && browser.storage.local && typeof browser.storage.local.set === 'function';
+}
+function persistLearned() {
+  if (!storageReady() || learnTimer !== null || typeof setTimeout !== 'function') return;
+  learnTimer = setTimeout(() => {
+    learnTimer = null;
+    try {
+      browser.storage.local.set({
+        learned: Array.from(learnedSites).slice(-5000),
+        forgotten: Array.from(forgottenSites).slice(-5000)
+      }).catch(() => {});
+    } catch (_) { /* storage unavailable */ }
+  }, 3000);
+}
+function hostOfUrl(raw) {
+  try { return new URL(raw).hostname.toLowerCase().replace(/\.$/, ''); } catch (_) { return ''; }
+}
+function probeEntry(tabId, site) {
+  let tab = probeSeen.get(tabId);
+  if (!tab) { tab = new Map(); probeSeen.set(tabId, tab); }
+  let entry = tab.get(site);
+  if (!entry) {
+    if (tab.size >= 300) return null;
+    entry = { host: '', types: new Set(), cookie: false, blocked: '' };
+    tab.set(site, entry);
+  }
+  return entry;
+}
+// Probe: remembers, for the page you are on, every third party that contacted it.
+function noteProbe(details, category) {
+  try {
+    if (!Number.isInteger(details.tabId) || details.tabId < 0 || !details.type || details.type === 'main_frame') return;
+    const host = hostOfUrl(details.url);
+    const originHost = hostOfUrl(details.originUrl || details.documentUrl || '');
+    if (!host || !originHost) return;
+    const site = siteOf(host);
+    if (site === siteOf(originHost) || category === 'local') return;
+    const entry = probeEntry(details.tabId, site);
+    if (!entry) return;
+    if (!entry.host) entry.host = host;
+    if (entry.types.size < 8) entry.types.add(details.type);
+    if (category) entry.blocked = category;
+  } catch (_) { /* probe is informational only */ }
+}
+// A tracker is learned when a third party sets cookies on LEARN_THRESHOLD different sites.
+// Only the learned tracker names are stored; the sites you visited are kept in memory and dropped when the browser closes.
+function onHeadersSeen(details) {
+  try {
+    if (!Number.isInteger(details.tabId) || details.tabId < 0) return;
+    if (!details.type || details.type === 'main_frame') return;
+    const headers = details.responseHeaders || [];
+    if (!headers.some((h) => h && String(h.name).toLowerCase() === 'set-cookie')) return;
+    const host = hostOfUrl(details.url);
+    const originHost = hostOfUrl(details.originUrl || details.documentUrl || '');
+    if (!host || !originHost || isLocalRequest(details.url)) return;
+    const site = siteOf(host);
+    const originSite = siteOf(originHost);
+    if (site === originSite) return;
+    const entry = probeEntry(details.tabId, site);
+    if (entry) { entry.cookie = true; if (!entry.host) entry.host = host; }
+    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    if (!cfg.categories.learned) return;
+    if (LEARN_EXEMPT.has(site) || isProtectedHost(host) || learnedSites.has(site) || forgottenSites.has(site)) return;
+    if (cfg.allow.some((domain) => hostMatches(host, domain))) return;
+    let seen = learnSeen.get(site);
+    if (!seen) {
+      if (learnSeen.size >= 5000) learnSeen.delete(learnSeen.keys().next().value);
+      seen = new Set();
+      learnSeen.set(site, seen);
+    }
+    if (seen.size < LEARN_MAX_SITES) seen.add(originSite);
+    if (seen.size >= LEARN_THRESHOLD) {
+      learnedSites.add(site);
+      learnSeen.delete(site);
+      persistLearned();
+    }
+  } catch (_) { /* learning must never break a request */ }
+}
+function learnedCategory(host, cfg, details) {
+  if (!cfg.categories.learned || learnedSites.size === 0 || !details.type || !LEARN_BLOCK_TYPES.has(details.type)) return '';
+  const site = siteOf(host);
+  if (!learnedSites.has(site) || LEARN_EXEMPT.has(site) || isProtectedHost(host)) return '';
+  const originHost = hostOfUrl(details.originUrl || details.documentUrl || '');
+  if (!originHost || siteOf(originHost) === site) return '';
+  return 'learned';
+}
+function probeReport(tabId) {
+  const tab = probeSeen.get(tabId);
+  const items = [];
+  if (tab) {
+    for (const [site, entry] of tab) {
+      let state = 'seen';
+      if (entry.blocked) state = entry.blocked;
+      else if (isProtectedHost(site) || LEARN_EXEMPT.has(site)) state = 'safe';
+      else if (learnedSites.has(site)) state = 'learned';
+      else if (entry.cookie) state = 'watching';
+      const seen = learnSeen.get(site);
+      items.push({ site: site, host: entry.host, types: Array.from(entry.types), cookie: entry.cookie, state: state, seenOn: seen ? seen.size : (learnedSites.has(site) ? LEARN_THRESHOLD : 0) });
+    }
+  }
+  const order = { watching: 1, seen: 3, safe: 4 };
+  items.sort((a, b) => ((order[a.state] || 0) - (order[b.state] || 0)) || a.site.localeCompare(b.site));
+  return { items: items.slice(0, 200), threshold: LEARN_THRESHOLD };
+}
+function rulesReport() {
+  return { rules: Array.from(learnedSites).sort().slice(0, 2000), total: learnedSites.size };
+}
+function forgetSite(site) {
+  const value = String(site || '').trim().toLowerCase();
+  if (!SITE_RE.test(value)) return { ok: false };
+  const had = learnedSites.delete(value);
+  forgottenSites.add(value);
+  learnSeen.delete(value);
+  persistLearned();
+  return { ok: true, removed: had };
+}
+function applyStored(stored) {
+  if (!stored || typeof stored !== 'object') return;
+  if (Array.isArray(stored.learned)) for (const d of stored.learned) if (typeof d === 'string' && SITE_RE.test(d)) learnedSites.add(d);
+  if (Array.isArray(stored.forgotten)) for (const d of stored.forgotten) if (typeof d === 'string' && SITE_RE.test(d)) forgottenSites.add(d);
+  for (const d of forgottenSites) learnedSites.delete(d);
+}
+if (typeof browser !== 'undefined' && browser.storage && browser.storage.local && typeof browser.storage.local.get === 'function') {
+  try { browser.storage.local.get(['learned', 'forgotten']).then(applyStored, () => {}); } catch (_) { /* storage unavailable */ }
+}
 function blockCategoryFor(details) {
   try {
     const parsed = new URL(details.url);
@@ -1202,6 +1374,8 @@ function blockCategoryFor(details) {
       const category = hostIndex.get(labels.slice(k).join('.'));
       if (category && cfg.categories[category]) return category;
     }
+    const learnedHit = learnedCategory(host, cfg, details);
+    if (learnedHit) return learnedHit;
     const listed = listCategory(parsed, host, cfg, details);
     if (listed) return listed;
     return pathCategory(parsed, host, cfg, details);
@@ -1299,8 +1473,9 @@ function isLocalRequest(rawUrl) {
 }
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (details.type === 'main_frame') blockCounts.delete(details.tabId);
+    if (details.type === 'main_frame') { blockCounts.delete(details.tabId); probeSeen.delete(details.tabId); }
     const category = isLocalRequest(details.url) ? 'local' : blockCategoryFor(details);
+    noteProbe(details, category);
     if (!category) return {};
     if (details.type !== 'main_frame') bump(details.tabId, category);
     return { cancel: true };
@@ -1308,6 +1483,9 @@ browser.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'] },
   ['blocking']
 );
+if (browser.webRequest.onHeadersReceived && typeof browser.webRequest.onHeadersReceived.addListener === 'function') {
+  browser.webRequest.onHeadersReceived.addListener(onHeadersSeen, { urls: ['<all_urls>'] }, ['responseHeaders']);
+}
 GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Browser.kt)"
 cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Browser.kt <<'GHOSTLEAF_EOF'
@@ -1851,10 +2029,19 @@ class Core(private val act: FragmentActivity) {
             "removeReadingItem" -> Reply.io(r) { db.removeReadingItem(ids.open(id), (c.argument<Number>("rowId") ?: 0).toLong()); null }
             "history" -> Reply.io(r) { jsonToList(db.listHistory(ids.open(id), c.n("limit") ?: 200)) }
             "clearHistory" -> Reply.io(r) { db.clearHistory(ids.open(id)); null }
-            "reader", "report" -> Io.ui {
+            "reader", "report", "probe", "rules" -> Io.ui {
                 try {
                     tabs.askPage(id, c.s("tabId"), c.method) { res ->
                         if (res == null || res.isEmpty()) Reply.fail(r, "NO_PAGE_SCRIPT", "The page could not be inspected") else Reply.ok(r, res)
+                    }
+                } catch (e: Exception) {
+                    fail(r, e)
+                }
+            }
+            "rulesRemove" -> Io.ui {
+                try {
+                    tabs.askPage(id, c.s("tabId"), c.method, mapOf("site" to c.s("site"))) { res ->
+                        if (res == null || res.isEmpty()) Reply.fail(r, "NO_PAGE_SCRIPT", "The blocker could not be reached on this page") else Reply.ok(r, res)
                     }
                 } catch (e: Exception) {
                     fail(r, e)
@@ -6280,6 +6467,12 @@ class GeckoApi {
     final d = await _call(_browser, which, {'identityId': identityId, 'tabId': tabId});
     return d is Map ? Map<Object?, Object?>.from(d) : const <Object?, Object?>{};
   }
+  static Future<Map<Object?, Object?>> probe(String identityId, String tabId) => pageTool(identityId, tabId, 'probe');
+  static Future<Map<Object?, Object?>> rules(String identityId, String tabId) => pageTool(identityId, tabId, 'rules');
+  static Future<bool> forgetRule(String identityId, String tabId, String site) async {
+    final d = await _call(_browser, 'rulesRemove', {'identityId': identityId, 'tabId': tabId, 'site': site});
+    return d is Map && d['ok'] == true;
+  }
   static Future<bool> findPage(String identityId, String tabId, String query, {bool backward = false}) async {
     final d = await _call(_browser, 'findPage', {
       'identityId': identityId, 'tabId': tabId, 'query': query, 'backward': backward,
@@ -6972,6 +7165,7 @@ class AppSettings extends ChangeNotifier {
         for (final key in const ['advertising', 'analytics', 'social', 'attribution'])
           key: stored[key] != false,
         'adult': stored['adult'] == true,
+        'learned': stored['learned'] != false,
       },
       'allow': saved['allow'] is List ? List<String>.from((saved['allow'] as List).whereType<String>()) : <String>[],
       'block': saved['block'] is List ? List<String>.from((saved['block'] as List).whereType<String>()) : <String>[],
@@ -6982,7 +7176,7 @@ class AppSettings extends ChangeNotifier {
   List<String> filterExceptions(String identityId, String action) =>
       List<String>.from(_filterConfig(identityId)[action] as List);
   Future<void> setFilterCategory(String identityId, String category, bool enabled) async {
-    const valid = {'advertising', 'analytics', 'social', 'attribution', 'adult'};
+    const valid = {'advertising', 'analytics', 'social', 'attribution', 'adult', 'learned'};
     if (!valid.contains(category)) throw ArgumentError('Unknown filter category');
     final config = _filterConfig(identityId);
     final categories = Map<String, bool>.from(config['categories'] as Map);
@@ -7314,6 +7508,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ('desktop', Icons.desktop_windows_outlined, 'Toggle desktop site'),
       ('copyLink', Icons.link, 'Copy page link'),
       ('report', Icons.shield_outlined, 'Site privacy report'),
+      ('probe', Icons.radar, 'Probe and rules'),
       ('security', Icons.security, 'Security centre'),
       ('privacy', Icons.privacy_tip_outlined, 'Privacy centre'),
       ('settings', Icons.settings_outlined, 'Settings'),
@@ -7551,6 +7746,14 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (url.isEmpty) return _toast('Open a webpage first');
     await Clipboard.setData(ClipboardData(text: url));
     _toast('Page link copied');
+  }
+  Future<void> _openProbeRules() async {
+    final id = _c.activeId;
+    final tab = _c.selected;
+    if (id == null || !mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ProbeRulesScreen(identityId: id, tabId: tab?.id ?? '', host: tab?.host ?? ''),
+    ));
   }
   Future<void> _report() async {
     final id = _c.activeId;
@@ -7843,6 +8046,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _copyPageLink();
       case 'report':
         return _report();
+      case 'probe':
+        return _openProbeRules();
       case 'downloads':
         return _openDownloads();
       case 'passwords':
@@ -8252,6 +8457,7 @@ GHOSTLEAF_EOF
 mkdir -p "$(dirname lib/ui/identity_screens.dart)"
 cat > lib/ui/identity_screens.dart <<'GHOSTLEAF_EOF'
 import 'dart:async';
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import '../services/gecko_api.dart';
 import '../services/identity_controller.dart';
@@ -8703,6 +8909,175 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
     );
   }
 }
+class ProbeRulesScreen extends StatefulWidget {
+  const ProbeRulesScreen({super.key, required this.identityId, required this.tabId, required this.host});
+  final String identityId;
+  final String tabId;
+  final String host;
+  @override
+  State<ProbeRulesScreen> createState() => _ProbeRulesScreenState();
+}
+
+class _ProbeRulesScreenState extends State<ProbeRulesScreen> {
+  List<Map<Object?, Object?>> _items = const <Map<Object?, Object?>>[];
+  List<String> _rules = const <String>[];
+  int _threshold = 3;
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (widget.tabId.isEmpty) {
+      setState(() { _loading = false; _error = 'Open a website first. The blocker runs inside the page.'; });
+      return;
+    }
+    setState(() { _loading = true; _error = null; });
+    try {
+      final probe = await GeckoApi.probe(widget.identityId, widget.tabId);
+      final rules = await GeckoApi.rules(widget.identityId, widget.tabId);
+      final items = probe['items'];
+      final list = rules['rules'];
+      if (!mounted) return;
+      setState(() {
+        _items = items is List ? <Map<Object?, Object?>>[for (final e in items) if (e is Map) Map<Object?, Object?>.from(e)] : const <Map<Object?, Object?>>[];
+        _rules = list is List ? <String>[for (final e in list) e.toString()] : const <String>[];
+        _threshold = (probe['threshold'] as num?)?.toInt() ?? 3;
+        _loading = false;
+      });
+    } on NativeFailure {
+      if (mounted) setState(() { _loading = false; _error = 'The blocker is not running on this page. Open a normal website and try again.'; });
+    } catch (e) {
+      if (mounted) setState(() { _loading = false; _error = e.toString(); });
+    }
+  }
+
+  Future<void> _forget(String site) async {
+    try {
+      await GeckoApi.forgetRule(widget.identityId, widget.tabId, site);
+    } catch (_) {}
+    await _load();
+  }
+
+  String _stateLabel(String state) {
+    switch (state) {
+      case 'learned': return 'Learned and blocked';
+      case 'advertising': return 'Blocked: ads';
+      case 'analytics': return 'Blocked: analytics';
+      case 'social': return 'Blocked: social';
+      case 'attribution': return 'Blocked: attribution';
+      case 'custom': return 'Blocked by you';
+      case 'adult': return 'Blocked: adult list';
+      case 'watching': return 'Watching';
+      case 'safe': return 'Protected';
+      default: return 'Seen';
+    }
+  }
+
+  Widget _probeTab() {
+    if (_items.isEmpty) {
+      return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('No third-party requests seen on this page yet. Reload it, then pull down to refresh.', textAlign: TextAlign.center)));
+    }
+    final blocked = _items.where((e) => !const {'watching', 'seen', 'safe'}.contains(e['state'])).length;
+    return ListView(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Text('${widget.host.isEmpty ? 'This page' : widget.host}: ${_items.length} third parties, $blocked blocked. '
+              'A third party that sets cookies on $_threshold different sites is learned and blocked from then on.',
+              style: const TextStyle(fontSize: 12, color: Colors.white60)),
+        ),
+        for (final e in _items)
+          ListTile(
+            dense: true,
+            title: Text(e['site']?.toString() ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text([
+              (e['types'] is List ? (e['types'] as List).join(', ') : ''),
+              if (e['cookie'] == true) 'sets cookies',
+              if (e['state'] == 'watching') 'seen on ${e['seenOn'] ?? 0} of $_threshold sites',
+            ].where((x) => x.isNotEmpty).join(' · ')),
+            trailing: Text(_stateLabel(e['state']?.toString() ?? ''), style: TextStyle(fontSize: 12, color: (e['state'] == 'watching' || e['state'] == 'seen' || e['state'] == 'safe') ? Colors.white60 : kGreen)),
+          ),
+      ],
+    );
+  }
+
+  // Only real blocking rules are shown and copied: no headers, comments or metadata.
+  String _ruleText(String site) => '||$site^\$third-party';
+
+  Future<void> _copy(String text, String message) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Widget _rulesTab() {
+    if (_rules.isEmpty) {
+      return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('No learned rules yet. Browse normally and trackers that follow you across sites will appear here.', textAlign: TextAlign.center)));
+    }
+    return ListView(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Text('${_rules.length} blocking rules. Headers, comments and metadata are not included. Remove a rule if a site stops working; it will not be learned again.',
+              style: const TextStyle(fontSize: 12, color: Colors.white60)),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  icon: const Icon(Icons.copy_all),
+                  label: const Text('Copy All Rules'),
+                  onPressed: () => unawaited(_copy(_rules.map(_ruleText).join('\n'), 'Copied ${_rules.length} rules')),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(onPressed: () => unawaited(_load()), child: const Text('Refresh')),
+            ],
+          ),
+        ),
+        for (final site in _rules)
+          ListTile(
+            dense: true,
+            title: Text(_ruleText(site), style: const TextStyle(fontFamily: 'monospace', fontSize: 13)),
+            onTap: () => unawaited(_copy(_ruleText(site), 'Rule copied')),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(onPressed: () => unawaited(_copy(_ruleText(site), 'Rule copied')), child: const Text('Copy')),
+                IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Remove rule', onPressed: () => unawaited(_forget(site))),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Probe and rules'),
+          actions: [IconButton(icon: const Icon(Icons.refresh), tooltip: 'Refresh', onPressed: () => unawaited(_load()))],
+          bottom: const TabBar(tabs: [Tab(text: 'Probe'), Tab(text: 'Rules')]),
+        ),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _error != null
+                ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
+                : TabBarView(children: [_probeTab(), _rulesTab()]),
+      ),
+    );
+  }
+}
+
 class SecurityCenterScreen extends StatefulWidget {
   const SecurityCenterScreen({super.key, required this.controller, required this.settings});
   final IdentityController controller;
@@ -9426,11 +9801,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ('analytics', 'Analytics'),
             ('social', 'Social widgets'),
             ('attribution', 'Attribution'),
+            ('learned', 'Learn trackers as I browse'),
             ('adult', 'Adult and piracy-ad sites'),
           ])
             SwitchListTile(
               title: Text(entry.$2),
-              subtitle: Text(entry.$1 == 'adult' ? 'Refuse to open sites on GhostLeaf’s adult-site list. Off by default; the list is a starter list and not complete.' : 'Block this category of tracker hosts'),
+              subtitle: Text(switch (entry.$1) {
+                'learned' => 'Blocks a third party once it has set cookies on 3 different sites. Only tracker names are saved, never the sites you visit. See them under Probe and rules in the menu.',
+                'adult' => 'Refuse to open sites on GhostLeaf’s adult-site list. Off by default; the list is a starter list and not complete.',
+                _ => 'Block this category of tracker hosts',
+              }),
               value: s.filterCategories(widget.identityId)[entry.$1] ?? (entry.$1 != 'adult'),
               onChanged: (v) => _setFilterCategory(entry.$1, v),
             ),
