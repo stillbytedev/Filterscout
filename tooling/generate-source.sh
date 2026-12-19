@@ -146,9 +146,10 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
       if (close) close.click();
       var video = player.querySelector('video');
       if (!video) return;
-      if (player.classList.contains('ad-showing')) {
+      if (player.classList.contains('ad-showing') && player.classList.contains('ad-interrupting')) {
         if (!mutedByUs) { prevMuted = video.muted; video.muted = true; mutedByUs = true; }
-        if (isFinite(video.duration) && video.duration > 0 && video.currentTime < video.duration - 0.1) video.currentTime = video.duration;
+        // Ads are short: never seek a long video, so a real video can never be skipped by mistake.
+        if (isFinite(video.duration) && video.duration > 0 && video.duration <= 180 && video.currentTime < video.duration - 0.1) video.currentTime = video.duration;
       } else if (mutedByUs) {
         video.muted = prevMuted;
         mutedByUs = false;
@@ -607,9 +608,7 @@ cat > tooling/ghostleaf-filters.txt <<'GHOSTLEAF_EOF'
 ! YouTube
 ||youtube.com/pagead/$image,script,xmlhttprequest,ping
 ||youtube.com/api/stats/ads$image,xmlhttprequest,ping
-||youtube.com/api/stats/atr$image,xmlhttprequest,ping
 ||youtube.com/ptracking$image,xmlhttprequest,ping
-||youtube.com/get_midroll_info$xmlhttprequest
 ||youtube.com/pcs/activeview$image,xmlhttprequest,ping
 ! Facebook / Instagram / Meta
 ||facebook.com/tr/$image,script,xmlhttprequest,ping,subdocument
@@ -2221,6 +2220,7 @@ object GeckoHost {
         val tor = bool("useTor", false)
         val resist = tor || bool("fingerprintProtection", false)
         val blockWebRtc = tor || bool("blockWebRtc", false)
+        val allowAutoplay = bool("allowAutoplay", true)
         val safeBrowsing = bool("safeBrowsing", true)
 val maximum = bool("maximumSecurity", false)
         val yaml = buildString {
@@ -2229,6 +2229,7 @@ val maximum = bool("maximumSecurity", false)
             append("  privacy.fingerprintingProtection: true\n")
             append("  fission.autostart: true\n")
             append("  media.peerconnection.enabled: ${!blockWebRtc}\n")
+            append("  media.autoplay.default: ${if (allowAutoplay) 0 else 1}\n")
             append("  media.peerconnection.ice.default_address_only: true\n")
             append("  privacy.donottrackheader.enabled: true\n")
             append("  privacy.globalprivacycontrol.enabled: true\n")
@@ -4232,7 +4233,11 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         val image = element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_IMAGE
         val actions = ArrayList<Pair<String, () -> Unit>>()
         if (link != null) {
-            actions.add("Open link in new tab" to { open(identityId, link) })
+            actions.add("Open link in new tab" to {
+                // Like Chrome: the new tab opens in the background so the video you are watching keeps playing.
+                open(identityId, link, switchTo = false)
+                android.widget.Toast.makeText(act, "Opened in a background tab", android.widget.Toast.LENGTH_SHORT).show()
+            })
             actions.add("Copy link" to {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("Link", link))
@@ -4343,7 +4348,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         loaded.add(id)
     }
     fun isLoaded(id: String): Boolean = loaded.contains(id)
-    fun open(identityId: String, url: String?): TabRecord {
+    fun open(identityId: String, url: String?, switchTo: Boolean = true): TabRecord {
         val i = ids.open(identityId)
         if (count(identityId) >= maxTabsPerIdentity) throw NativeError("LIMIT", "Too many tabs in this identity")
         val u = if (url.isNullOrBlank()) "" else safeUrl(url)
@@ -4351,7 +4356,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         t.url = u
         tabs[t.id] = t
         loaded.add(identityId)
-        select(identityId, t.id)
+        if (switchTo || selected[identityId] == null) select(identityId, t.id)
         ids.touch(identityId)
         persistSoon(identityId)
         changedList(identityId)
@@ -7099,6 +7104,8 @@ class AppSettings extends ChangeNotifier {
   Future<void> setSafeBrowsing(bool v) => _set('safeBrowsing', v);
   bool get androidAutofill => _p.getBool('androidAutofill') ?? true;
   Future<void> setAndroidAutofill(bool v) => _set('androidAutofill', v);
+  bool get allowAutoplay => _p.getBool('allowAutoplay') ?? true;
+  Future<void> setAllowAutoplay(bool v) => _set('allowAutoplay', v);
   bool get domainLockEnabled => _p.getBool('domainLockEnabled') ?? true;
   Future<void> setDomainLockEnabled(bool v) => _set('domainLockEnabled', v);
   bool get bankingOnlyMode => _p.getBool('bankingOnlyMode') ?? false;
@@ -9884,6 +9891,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: const Text('Lets your chosen autofill service, such as Bitwarden, fill sign-in forms. Applies after restarting the app.'),
             value: s.androidAutofill,
             onChanged: s.setAndroidAutofill,
+          ),
+          SwitchListTile(
+            title: const Text('Allow video autoplay'),
+            subtitle: const Text('Lets a video start by itself after you open it, as in Chrome. Turn off to require a tap on every video. Applies after restarting the app.'),
+            value: s.allowAutoplay,
+            onChanged: s.setAllowAutoplay,
           ),
           SwitchListTile(
             title: const Text('Strong fingerprint resistance'),
