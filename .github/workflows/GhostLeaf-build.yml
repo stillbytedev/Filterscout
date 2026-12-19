@@ -400,6 +400,82 @@ jobs:
           assert.equal(blocked('https://doubleclick.net/ad.js', 7), true, 'removed tab configuration is discarded');
           console.log('Passed ' + (cases.length + 10 + extra.length + 2) + ' generated request-filter runtime cases.');
           NODE
+      - name: Test tracker learning, Probe and Rules
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          let requestHandler = null, messageHandler = null, headersHandler = null;
+          const stored = {};
+          const browser = {
+            runtime: { onMessage: { addListener(h) { messageHandler = h; } } },
+            tabs: { onRemoved: { addListener() {} } },
+            storage: { local: { get() { return Promise.resolve({}); }, set(o) { Object.assign(stored, o); return Promise.resolve(); } } },
+            webRequest: {
+              onBeforeRequest: { addListener(h) { requestHandler = h; } },
+              onHeadersReceived: { addListener(h) { headersHandler = h; } }
+            }
+          };
+          const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + fs.readFileSync(dir + 'filters_data.js', 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise, Date, Error, JSON, setTimeout, clearTimeout, Boolean });
+          const hit = (tab, url, type, origin) => requestHandler({ url, tabId: tab, type, originUrl: origin }).cancel === true;
+          const cookie = (tab, url, type, origin) => headersHandler({ url, tabId: tab, type, originUrl: origin, responseHeaders: [{ name: 'Set-Cookie', value: 'id=1' }] });
+          const send = (tab, msg) => messageHandler(msg, { tab: { id: tab } });
+          const tracker = 'https://pixel.tracker-fixture.net/p.gif';
+          cookie(1, tracker, 'image', 'https://news-a.example/');
+          cookie(1, tracker, 'image', 'https://news-a.example/other');
+          cookie(1, tracker, 'image', 'https://shop-b.example/');
+          assert.equal(hit(1, tracker, 'image', 'https://blog-d.example/'), false, 'two sites are not enough to learn a tracker');
+          cookie(1, tracker, 'image', 'https://forum-c.example/');
+          assert.equal(hit(1, tracker, 'image', 'https://blog-d.example/'), true, 'third-party cookies on 3 sites teach the blocker');
+          assert.equal(hit(1, 'https://pixel.tracker-fixture.net/lib.js', 'script', 'https://blog-d.example/'), true, 'learned tracker blocked for scripts too');
+          assert.equal(hit(1, tracker, 'stylesheet', 'https://blog-d.example/'), false, 'stylesheets are never blocked by learning');
+          assert.equal(hit(1, tracker, 'font', 'https://blog-d.example/'), false, 'fonts are never blocked by learning');
+          assert.equal(hit(1, 'https://www.tracker-fixture.net/', 'main_frame', undefined), false, 'visiting the tracker itself is allowed');
+          assert.equal(hit(1, tracker, 'image', 'https://www.tracker-fixture.net/'), false, 'first-party use is allowed');
+          send(2, { cmd: 'ghostleaf-tab-config', config: { categories: { learned: false } } });
+          assert.equal(hit(2, tracker, 'image', 'https://blog-d.example/'), false, 'learning can be switched off per identity');
+          send(3, { cmd: 'ghostleaf-tab-config', config: { allow: ['tracker-fixture.net'] } });
+          assert.equal(hit(3, tracker, 'image', 'https://blog-d.example/'), false, 'allow exception overrides learned blocking');
+          for (const t of ['https://www.google.com/recaptcha/api.js', 'https://checkout.razorpay.com/v1/x.js', 'https://api.hdfcbank.com/x', 'https://cdn.example-gov.gov.in/a.js']) {
+            for (const o of ['https://a1.example/', 'https://a2.example/', 'https://a3.example/', 'https://a4.example/']) cookie(1, t, 'script', o);
+            assert.equal(hit(1, t, 'script', 'https://a5.example/'), false, 'must never be learned: ' + t);
+          }
+          (async () => {
+            // Probe: what the current page contacted
+            requestHandler({ url: 'https://shop-b.example/', tabId: 8, type: 'main_frame' });
+            hit(8, 'https://pixel.tracker-fixture.net/p.gif', 'image', 'https://shop-b.example/');
+            hit(8, 'https://cdn.neutral-fixture.net/a.js', 'script', 'https://shop-b.example/');
+            cookie(8, 'https://cdn.neutral-fixture.net/a.js', 'script', 'https://shop-b.example/');
+            hit(8, 'https://shop-b.example/own.js', 'script', 'https://shop-b.example/');
+            const probe = await send(8, { cmd: 'ghostleaf-probe' });
+            const byStatus = Object.fromEntries(probe.items.map((i) => [i.site, i]));
+            assert.equal(byStatus['tracker-fixture.net'].state, 'learned', 'probe shows learned and blocked trackers');
+            assert.equal(byStatus['neutral-fixture.net'].state, 'watching', 'probe shows trackers still being watched');
+            assert.equal(byStatus['neutral-fixture.net'].cookie, true, 'probe shows cookie evidence');
+            assert.ok(!byStatus['shop-b.example'], 'first-party requests are not listed');
+            assert.equal(probe.threshold, 3, 'probe reports the learning threshold');
+            requestHandler({ url: 'https://shop-b.example/next', tabId: 8, type: 'main_frame' });
+            assert.equal((await send(8, { cmd: 'ghostleaf-probe' })).items.length, 0, 'probe resets when a new page loads');
+            // Rules: learned rules can be listed and removed
+            const rules = await send(1, { cmd: 'ghostleaf-rules' });
+            assert.ok(rules.rules.includes('tracker-fixture.net'), 'learned rule is listed');
+            assert.ok(!rules.rules.includes('google.com'), 'shared infrastructure is never in the rules');
+            assert.equal((await send(1, { cmd: 'ghostleaf-rules-remove', site: 'not a host!' })).ok, false, 'invalid rule names are rejected');
+            assert.equal((await send(1, { cmd: 'ghostleaf-rules-remove', site: 'tracker-fixture.net' })).ok, true, 'rule removal succeeds');
+            assert.equal(hit(1, tracker, 'image', 'https://blog-d.example/'), false, 'removed rule stops blocking at once');
+            for (const o of ['https://r1.example/', 'https://r2.example/', 'https://r3.example/', 'https://r4.example/']) cookie(1, tracker, 'image', o);
+            assert.equal(hit(1, tracker, 'image', 'https://blog-d.example/'), false, 'a removed rule is not learned again');
+            await new Promise((resolve) => setTimeout(resolve, 3200));
+            assert.ok(Array.isArray(stored.learned) && !stored.learned.includes('tracker-fixture.net'), 'removal is persisted');
+            assert.ok(stored.forgotten.includes('tracker-fixture.net'), 'forgotten rules are persisted');
+            assert.ok(!JSON.stringify(stored).includes('news-a.example'), 'visited sites must never be stored');
+            console.log('Passed tracker-learning, Probe and Rules tests.');
+          })().catch((e) => { console.error(e); process.exit(1); });
+          NODE
       - run: flutter pub get
       - name: Scan workflow for invisible bidi controls
         run: |
