@@ -1,1 +1,554 @@
-
+name: GhostLeaf (single-file build)
+on:
+  schedule:
+    - cron: '30 3 * * 1'
+  push:
+    branches: [main, ghostleaf-original-youtube-test-20261217, ghostleaf-page-tools-20261217, ghostleaf-find-in-page-20261217, ghostleaf-desktop-site-20261217, ghostleaf-reading-list-20261217]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Optional numeric override for --build-number (default: run number)'
+        required: false
+        default: ''
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+permissions:
+  contents: read
+env:
+  FLUTTER_VERSION: '3.50.0'
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+jobs:
+  engine-check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: Fail when a newer GeckoView is available
+        run: |
+          set -euo pipefail
+          PINNED="$(grep -oE 'geckoview-omni:[0-9][0-9.+]*' tooling/generate-source.sh | head -1 | cut -d: -f2 || true)"
+          [ -n "$PINNED" ] || { echo "::error::Could not find the pinned GeckoView version in tooling/generate-source.sh"; exit 1; }
+          LATEST="$(curl -fsSL https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview-omni/maven-metadata.xml | grep -oE '<version>[0-9.]+</version>' | sed -E 's/<[^>]+>//g' | sort -V | tail -1)"
+          echo "pinned=$PINNED latest=$LATEST"
+          PIN_MAJOR="${PINNED%%.*}"
+          LATEST_MAJOR="${LATEST%%.*}"
+          if [ "$LATEST_MAJOR" -gt "$PIN_MAJOR" ]; then
+            echo "::error::Newer GeckoView major version $LATEST_MAJOR is available (pinned $PINNED). Review the release notes, update the version and rebuild."; exit 1
+          fi
+  build:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with: { distribution: temurin, java-version: '21' }
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - name: Install and verify Android SDK 37.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo '::error::Android sdkmanager is missing'; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools"
+          test -f "$ANDROID_HOME/platforms/android-37.2/android.jar" || {
+            echo '::error::Android API 37.2 platform was not installed'
+            ls -la "$ANDROID_HOME/platforms"
+            exit 1
+          }
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37.2|build-tools;37.0.0'
+      - name: Generate Android scaffold
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && flutter create --org com.ghostleaf --project-name ghostleaf --platforms=android --no-pub ghostleaf)
+          cp -R "$tmp/ghostleaf/android" android
+          python3 - <<'PYTOOL'
+          from pathlib import Path
+          import re
+          settings = Path('android/settings.gradle.kts')
+          text = settings.read_text()
+          text, n = re.subn(r'(id\(\"com\.android\.application\"\) version \")([0-9.]+)(\")', r'\g<1>9.4.0\g<3>', text)
+          if n != 1:
+              raise SystemExit(f'Expected one Android Gradle Plugin version in settings.gradle.kts; found {n}')
+          settings.write_text(text)
+          wrapper = Path('android/gradle/wrapper/gradle-wrapper.properties')
+          text = wrapper.read_text()
+          text, n = re.subn(r'gradle-[0-9.]+-(?:all|bin)\.zip', 'gradle-9.6.0-bin.zip', text)
+          if n != 1:
+              raise SystemExit(f'Expected one Gradle distribution URL; found {n}')
+          wrapper.write_text(text)
+          props = Path('android/gradle.properties')
+          text = props.read_text() if props.exists() else ''
+          for flag in ('android.builtInKotlin=false', 'android.newDsl=false'):
+              if not any(line.strip().startswith(flag.split('=')[0] + '=') for line in text.splitlines()):
+                  text += ('\n' if text and not text.endswith('\n') else '') + flag + '\n'
+          props.write_text(text)
+          PYTOOL
+      - name: Generate GhostLeaf source and hardened Android config
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f tooling/generate-source.sh || { echo '::error::tooling/generate-source.sh is missing from the repository'; exit 1; }
+          echo "generate-source.sh: $(wc -c < tooling/generate-source.sh) bytes, $(wc -l < tooling/generate-source.sh) lines"
+          tail -n 1 tooling/generate-source.sh | grep -qx '# end of generate-source.sh' || {
+            echo '::error::tooling/generate-source.sh is truncated or an old copy. Re-upload the full latest file (about 470 KB, last line "# end of generate-source.sh").'
+            exit 1
+          }
+          bash tooling/generate-source.sh
+          for f in lib/security/security_shield.dart lib/main.dart android/app/src/main/assets/ghostleaf/background.js tooling/compile_filters.py tooling/ghostleaf-filters.txt tooling/ghostleaf-adult.txt; do
+            test -s "$f" || { echo "::error::Generation did not produce $f"; exit 1; }
+          done
+      - name: Generate bundled tracker rules from GhostLeaf's own policy
+        run: |
+          set -euo pipefail
+          python3 - <<'PYRULES'
+          from pathlib import Path
+          import ipaddress
+          import json
+          import re
+          def valid_rule_host(host):
+              if not isinstance(host, str) or len(host) > 253 or host != host.lower():
+                  return False
+              if '*' in host or host.endswith('.') or '..' in host:
+                  return False
+              if re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', host):
+                  return False
+              try:
+                  ipaddress.ip_address(host)
+                  return False
+              except ValueError:
+                  pass
+              labels = host.split('.')
+              if len(labels) < 2:
+                  return False
+              label_pattern = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+              return all(1 <= len(label) <= 63 and label_pattern.fullmatch(label) for label in labels)
+          assert valid_rule_host('doubleclick.net')
+          assert valid_rule_host('metrics.example.co.in')
+          for invalid in ('localhost', '*.example.com', '.example.com', 'example..com',
+                          'example.com.', '-bad.example', 'bad-.example', '256.256.256.256',
+                          'UPPER.example', 'bad host.example', '8.8.8.8',
+                          '256.256.256.256', '999.1.1.1'):
+              assert not valid_rule_host(invalid), f'Unexpectedly accepted rule host: {invalid}'
+          source = Path('lib/security/security_shield.dart').read_text(encoding='utf-8')
+          match = re.search(r"const Map<String, List<String>> kTrackerRuleCategories = \{(.*?)\n\s*\};", source, re.S)
+          if not match:
+              raise SystemExit('Could not locate GhostLeaf rule registry')
+          categories = {}
+          for key, body in re.findall(r"'([a-z_]+)'\s*:\s*\[(.*?)\]", match.group(1), re.S):
+              hosts = re.findall(r"'([^']+)'", body)
+              if not hosts or any(not valid_rule_host(host) for host in hosts):
+                  raise SystemExit(f'Invalid GhostLeaf DNS host rule in category: {key}')
+              if len(hosts) != len(set(hosts)):
+                  raise SystemExit(f'Duplicate host rule in category: {key}')
+              categories[key] = sorted(hosts)
+          expected = {'advertising', 'analytics', 'social', 'attribution'}
+          if set(categories) != expected:
+              raise SystemExit(f'Rule categories mismatch: {sorted(categories)}')
+          flattened = [host for group in categories.values() for host in group]
+          if len(flattened) != len(set(flattened)):
+              raise SystemExit('A host appears in more than one GhostLeaf category')
+          Path('android/app/src/main/assets/ghostleaf/blocked_hosts.js').write_text(
+              '// Generated exclusively from GhostLeaf security_shield.dart\n'
+              'var GHOSTLEAF_RULES_BY_CATEGORY = ' + json.dumps(categories, separators=(',', ':')) + ';\n'
+              'var GHOSTLEAF_BLOCKED_HOSTS = Object.keys(GHOSTLEAF_RULES_BY_CATEGORY).reduce(function(all, key) { return all.concat(GHOSTLEAF_RULES_BY_CATEGORY[key]); }, []);\n',
+              encoding='utf-8'
+          )
+          print('Validated GhostLeaf categories: ' + ', '.join(f'{key}={len(value)}' for key, value in categories.items()))
+          PYRULES
+      - name: Compile GhostLeaf filter rules
+        run: |
+          set -euo pipefail
+          out=android/app/src/main/assets/ghostleaf/filters_data.js
+          python3 tooling/compile_filters.py --own tooling/ghostleaf-filters.txt --adult tooling/ghostleaf-adult.txt --out "$out" --min-rules 50
+          ls -l "$out"
+      - name: Test filter-list compiler and engine
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ft"
+          cat > "$RUNNER_TEMP/ft/fixture.txt" <<'FIXTURE'
+          ||adnet-fixture.com^$third-party
+          ||ads.firstparty-fixture.com^
+          ||serve-fixture.org/banners/
+          /adframe-fixture.
+          ||cdn-fixture.com/slot.js$script,domain=site-a.com|~sub.site-a.com
+          @@||ads.firstparty-fixture.com/allowed/$script
+          ||pagead-fixture.net^$important
+          @@||pagead-fixture.net^$script
+          ||redir-fixture.com^$redirect=noopjs
+          ##.ad-banner-fixture
+          site-b.com##.sponsored-box
+          ~site-c.com##.generic-ad
+          site-b.com#@#.sponsored-box
+          ##div:has-text(Sponsored)
+          FIXTURE
+          python3 tooling/compile_filters.py --ads "$RUNNER_TEMP/ft/fixture.txt" --priv /dev/null --out "$RUNNER_TEMP/ft/fixture.js"
+          FT="$RUNNER_TEMP/ft/fixture.js" node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          let requestHandler = null, messageHandler = null;
+          const browser = {
+            runtime: { onMessage: { addListener(h) { messageHandler = h; } } },
+            tabs: { onRemoved: { addListener() {} } },
+            webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+          };
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' +
+            fs.readFileSync(process.env.FT, 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise });
+          const hit = (url, type, origin) => requestHandler({ url, tabId: 1, type, originUrl: origin }).cancel === true;
+          const page = 'https://news.example.com/story';
+          const cases = [
+            ['https://adnet-fixture.com/a.js', 'script', page, true, 'third-party rule blocks third-party'],
+            ['https://adnet-fixture.com/a.js', 'script', 'https://www.adnet-fixture.com/', false, 'third-party rule spares same-site pages'],
+            ['https://adnet-fixture.com/a.js', 'script', undefined, false, 'party rule with unknown origin does not block'],
+            ['https://ads.firstparty-fixture.com/x.gif', 'image', 'https://www.firstparty-fixture.com/', true, 'first-party ad subdomain is blocked'],
+            ['https://ads.firstparty-fixture.com/allowed/x.js', 'script', page, false, 'exception overrides block'],
+            ['https://ads.firstparty-fixture.com/allowed/x.gif', 'image', page, true, 'exception is limited to its type'],
+            ['https://serve-fixture.org/banners/1.png', 'image', page, true, 'host plus path rule'],
+            ['https://serve-fixture.org/other/1.png', 'image', page, false, 'path rule does not over-match'],
+            ['https://x.test/adframe-fixture.html', 'sub_frame', page, true, 'token-indexed rule'],
+            ['https://cdn-fixture.com/slot.js', 'script', 'https://site-a.com/', true, 'domain= include'],
+            ['https://cdn-fixture.com/slot.js', 'script', 'https://sub.site-a.com/', false, 'domain= exclude'],
+            ['https://cdn-fixture.com/slot.js', 'script', 'https://other.com/', false, 'domain= not listed'],
+            ['https://cdn-fixture.com/slot.js', 'image', 'https://site-a.com/', false, 'type restriction'],
+            ['https://pagead-fixture.net/x.js', 'script', page, true, '$important beats exception'],
+            ['https://redir-fixture.com/x.js', 'script', page, false, 'unsupported options are skipped, not guessed'],
+            ['https://ads.firstparty-fixture.com/', 'main_frame', undefined, false, 'top-level pages are never list-blocked'],
+            ['https://en.wikipedia.org/wiki/Advertising', 'main_frame', undefined, false, 'ordinary page']
+          ];
+          for (const [url, type, origin, expected, label] of cases) assert.equal(hit(url, type, origin), expected, label + ': ' + url);
+          return_ok();
+          function return_ok() {
+            const res = (host) => messageHandler({ cmd: 'ghostleaf-cosmetic' }, { tab: { id: 1 }, url: 'https://' + host + '/' });
+            Promise.all([res('site-b.com'), res('www.site-c.com'), res('other.org')]).then(([b, c, o]) => {
+              assert.ok(b.css.includes('.ad-banner-fixture{display:none !important;}'), 'generic hide');
+              assert.ok(!b.css.includes('.sponsored-box'), 'site-specific hide is undone by #@#');
+              assert.ok(!c.css.includes('.generic-ad'), '~domain exclusion');
+              assert.ok(o.css.includes('.generic-ad') && !o.css.includes('.sponsored-box'), 'other sites get generic rules only');
+              assert.ok(!o.css.includes('has-text'), 'procedural rules are dropped');
+              console.log('Passed ' + (cases.length + 5) + ' filter-list engine cases.');
+            }).catch((e) => { console.error(e); process.exit(1); });
+          }
+          NODE
+      - name: Check compiled rules against must-not-break sites
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          const data = fs.readFileSync(dir + 'filters_data.js', 'utf8');
+          assert.ok(!/GHOSTLEAF_FILTERS\s*=\s*null/.test(data), 'GhostLeaf own filter rules must always be compiled');
+          let requestHandler = null, mh = null;
+          const browser = {
+            runtime: { onMessage: { addListener(h) { mh = h; } } }, tabs: { onRemoved: { addListener() {} } },
+            webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+          };
+          vm.runInNewContext(fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + data + '\n' + fs.readFileSync(dir + 'background.js', 'utf8'),
+            { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise });
+          const hit = (url, type, origin) => requestHandler({ url, tabId: 1, type, originUrl: origin }).cancel === true;
+          const wiki = 'https://en.wikipedia.org/wiki/Main_Page';
+          for (const [url, type] of [
+            ['https://upload.wikimedia.org/wikipedia/commons/a/a9/logo.png', 'image'],
+            ['https://en.wikipedia.org/w/load.php?modules=startup', 'script'],
+            ['https://github.githubassets.com/assets/app.js', 'script'],
+            ['https://fonts.gstatic.com/s/roboto/v30/x.woff2', 'font']
+          ]) assert.equal(hit(url, type, wiki), false, 'must not block: ' + url);
+          assert.equal(hit('https://securepubads.g.doubleclick.net/tag/js/gpt.js', 'script', 'https://example.com/'), true, 'known ad script is blocked');
+          const yt = 'https://www.youtube.com/watch?v=x';
+          assert.equal(hit('https://www.youtube.com/api/stats/ads?ver=2', 'xmlhttprequest', yt), true, 'own rule: YouTube ad stats');
+          assert.equal(hit('https://www.youtube.com/pagead/adview?x=1', 'image', yt), true, 'own rule: YouTube pagead');
+          assert.equal(hit('https://www.youtube.com/s/player/abc/player_ias.vflset/en_US/base.js', 'script', yt), false, 'YouTube player script stays');
+          assert.equal(hit('https://www.youtube.com/youtubei/v1/player?key=x', 'xmlhttprequest', yt), false, 'YouTube player API stays');
+          assert.equal(hit('https://www.youtube.com/watch?v=x', 'main_frame', undefined), false, 'YouTube page stays');
+          assert.equal(hit('https://ads-api.twitter.com/12/measurement', 'xmlhttprequest', 'https://x.com/home'), true, 'own rule: X ads API');
+          assert.equal(hit('https://x.com/i/api/graphql/abc/HomeTimeline', 'xmlhttprequest', 'https://x.com/home'), false, 'X timeline API stays');
+          assert.equal(hit('https://alb.reddit.com/rp.gif?x=1', 'image', 'https://www.reddit.com/'), true, 'own rule: Reddit pixel');
+          assert.equal(hit('https://www.reddit.com/r/test/comments/abc/', 'sub_frame', 'https://www.reddit.com/'), false, 'Reddit content stays');
+          assert.equal(hit('https://www.example.in/static/adsbygoogle.js', 'script', 'https://www.example.in/'), true, 'self-hosted ad script is blocked');
+          const dnb = [
+            'onlinesbi.sbi', 'sbi.co.in', 'hdfcbank.com', 'icicibank.com', 'axisbank.com', 'kotak.com', 'paytm.com', 'phonepe.com',
+            'razorpay.com', 'npci.org.in', 'zerodha.com', 'groww.in', 'policybazaar.com', 'uidai.gov.in', 'incometax.gov.in',
+            'gst.gov.in', 'digilocker.gov.in', 'passportindia.gov.in', 'epfindia.gov.in', 'irctc.co.in', 'wikipedia.org', 'github.com',
+            'netflix.com', 'chatgpt.com', 'claude.ai', 'whatsapp.com', 'canva.com', 'live.com', 'microsoft.com'
+          ];
+          for (const d of dnb) {
+            const page = 'https://www.' + d + '/login';
+            for (const [path, type] of [['/', 'main_frame'], ['/static/app.js', 'script'], ['/api/v1/session', 'xmlhttprequest'], ['/assets/logo.png', 'image'], ['/embed', 'sub_frame'], ['/fonts/a.woff2', 'font']]) {
+              assert.equal(hit('https://www.' + d + path, type, type === 'main_frame' ? undefined : page), false, 'must not block ' + d + path + ' (' + type + ')');
+            }
+          }
+          const infra = [
+            ['https://www.google.com/recaptcha/api.js', 'script'], ['https://www.gstatic.com/recaptcha/releases/x/recaptcha__en.js', 'script'],
+            ['https://www.google.com/recaptcha/api2/anchor?k=1', 'sub_frame'], ['https://challenges.cloudflare.com/turnstile/v0/api.js', 'script'],
+            ['https://js.hcaptcha.com/1/api.js', 'script'], ['https://checkout.razorpay.com/v1/checkout.js', 'script'],
+            ['https://api.razorpay.com/v1/standard_checkout/payments', 'xmlhttprequest'], ['https://accounts.google.com/gsi/client', 'script'],
+            ['https://login.microsoftonline.com/common/oauth2/v2.0/authorize', 'sub_frame'], ['https://appleid.cdn-apple.com/appleauth/static/jsapi/appleid/1/en_US/appleid.auth.js', 'script']
+          ];
+          for (const [url, type] of infra) assert.equal(hit(url, type, 'https://www.sbi.co.in/login'), false, 'must not block sign-in or payment infrastructure: ' + url);
+          assert.equal(hit('https://www.amazon.in/gp/delivery-ad/x', 'image', 'https://www.amazon.in/'), true, 'own rule: amazon delivery ad');
+          assert.equal(hit('https://wzrkt.com/hello', 'xmlhttprequest', 'https://www.nykaa.com/'), true, 'own rule: CleverTap attribution');
+          const tabHit = (tab, url, type) => requestHandler({ url, tabId: tab, type }).cancel === true;
+          assert.equal(tabHit(21, 'https://www.pornhub.com/', 'main_frame'), false, 'adult blocking is off by default');
+          mh({ cmd: 'ghostleaf-tab-config', config: { categories: { adult: true } } }, { tab: { id: 22 } });
+          assert.equal(tabHit(22, 'https://www.pornhub.com/', 'main_frame'), true, 'adult site page blocked when enabled');
+          assert.equal(tabHit(22, 'https://cdn.xvideos.com/a.js', 'script'), true, 'adult subdomain blocked when enabled');
+          assert.equal(tabHit(22, 'https://notpornhub.com/', 'main_frame'), false, 'adult suffix match respects label boundary');
+          assert.equal(tabHit(22, 'https://en.wikipedia.org/wiki/Pornography', 'main_frame'), false, 'encyclopedia stays reachable with adult blocking on');
+          const adultList = fs.readFileSync('tooling/ghostleaf-adult.txt', 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('!'));
+          for (const d of dnb) for (const a of adultList) assert.ok(a !== d && !a.endsWith('.' + d) && !d.endsWith('.' + a), 'adult list must not contain protected site ' + d);
+          console.log('Compiled filter lists passed own-rule and false-positive guards.');
+          NODE
+      - name: Test generated request-filter runtime
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          let requestHandler = null;
+          let messageHandler = null;
+          const removedListeners = [];
+          const browser = {
+            runtime: { onMessage: { addListener(handler) { messageHandler = handler; } } },
+            tabs: { onRemoved: { addListener(handler) { removedListeners.push(handler); } } },
+            webRequest: {
+              onBeforeRequest: {
+                addListener(handler) { requestHandler = handler; }
+              }
+            }
+          };
+          const source =
+            fs.readFileSync('android/app/src/main/assets/ghostleaf/blocked_hosts.js', 'utf8') +
+            '\n' +
+            fs.readFileSync('android/app/src/main/assets/ghostleaf/background.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise });
+          assert.equal(typeof requestHandler, 'function', 'request filter listener must register');
+          const blocked = (url, tabId = 1) => requestHandler({ url, tabId }).cancel === true;
+          const configure = (tabId, config) => messageHandler({ cmd: 'ghostleaf-tab-config', config }, { tab: { id: tabId } });
+          const cases = [
+            ['https://doubleclick.net/ads.js', true, 'exact tracker host'],
+            ['https://sub.doubleclick.net/ads.js', true, 'tracker subdomain'],
+            ['https://DOUBLECLICK.NET./ads.js', true, 'case and trailing-dot normalization'],
+            ['https://notdoubleclick.net/ads.js', false, 'suffix-boundary protection'],
+            ['https://doubleclick.net.evil.example/ads.js', false, 'lookalike suffix must not match'],
+            ['https://example.com/page', false, 'ordinary public site'],
+            ['http://127.0.0.1/admin', true, 'IPv4 loopback'],
+            ['http://10.0.0.8/private', true, 'private IPv4 network'],
+            ['http://8.8.8.8/', false, 'public IPv4 address']
+          ];
+          for (const [url, expected, label] of cases) {
+            assert.equal(blocked(url), expected, label + ': ' + url);
+          }
+          configure(7, {
+            categories: { advertising: true, analytics: true, social: true, attribution: true },
+            allow: ['doubleclick.net'],
+            block: ['example.org']
+          });
+          configure(9, {
+            categories: { advertising: false, analytics: true, social: true, attribution: true },
+            allow: [],
+            block: []
+          });
+          assert.equal(blocked('https://doubleclick.net/ad.js', 7), false, 'allow exception overrides enabled tracker category');
+          assert.equal(blocked('https://sub.doubleclick.net/ad.js', 7), false, 'allow exception covers subdomains');
+          assert.equal(blocked('https://google-analytics.com/collect', 7), true, 'enabled analytics category remains blocked');
+          assert.equal(blocked('https://example.org/page', 7), true, 'block exception forces blocking');
+          assert.equal(blocked('https://sub.example.org/page', 7), true, 'block exception covers subdomains');
+          assert.equal(blocked('https://notexample.org/page', 7), false, 'exception matching respects label boundary');
+          assert.equal(blocked('https://googlesyndication.com/ad.js', 9), false, 'disabled advertising category is not blocked');
+          assert.equal(blocked('https://googlesyndication.com/ad.js', 8), true, 'another tab retains its independent default policy');
+          assert.equal(blocked('http://127.0.0.1/', 7), true, 'local-network protection cannot be bypassed by allow');
+          const typed = (url, type, originUrl, tabId = 1) => requestHandler({ url, tabId, type, originUrl }).cancel === true;
+          const pageOrigin = 'https://news.example.com/story';
+          const extra = [
+            ['https://cdn.adnetwork-example.net/pagead/js/show.js', 'script', pageOrigin, 1, true, 'third-party ad path'],
+            ['https://news.example.com/pagead/js/show.js', 'script', pageOrigin, 1, false, 'same-site path is never blocked'],
+            ['https://cdn.adnetwork-example.net/pagead/js/show.js', 'main_frame', pageOrigin, 1, false, 'top-level navigation is never blocked by path'],
+            ['https://cdn.adnetwork-example.net/pagead/js/show.js', 'stylesheet', pageOrigin, 1, false, 'stylesheets are not path-blocked'],
+            ['https://cdn.adnetwork-example.net/lib/jquery.js', 'script', pageOrigin, 1, false, 'ordinary third-party script'],
+            ['https://static.vendor-example.org/prebid.js', 'script', pageOrigin, 1, true, 'header-bidding script'],
+            ['https://static.vendor-example.org/prebid.js', 'script', pageOrigin, 9, false, 'path rules honour the advertising toggle'],
+            ['https://www.facebook.com/tr/?id=1', 'image', pageOrigin, 1, true, 'facebook pixel'],
+            ['https://www.facebook.com/login', 'sub_frame', pageOrigin, 1, false, 'other facebook paths are not blocked'],
+            ['https://cdn.vendor-example.org/ga.js', 'script', pageOrigin, 1, true, 'third-party analytics script path'],
+            ['https://cdn.adnetwork-example.net/pagead/js/show.js', 'script', undefined, 1, false, 'unknown origin is not path-blocked'],
+            ['https://www.bbc.co.uk/pagead/js/a.js', 'script', 'https://news.bbc.co.uk/x', 1, false, 'multi-part suffix same-site check'],
+            ['https://static.criteo.net/js/ld/publishertag.js', 'script', pageOrigin, 1, true, 'expanded host rule covers criteo.net']
+          ];
+          for (const [url, type, originUrl, tabId, expected, label] of extra) {
+            assert.equal(typed(url, type, originUrl, tabId), expected, label + ': ' + url);
+          }
+          messageHandler({ cmd: 'ghostleaf-stats' }, { tab: { id: 1 } }).then((stats) => {
+            assert.ok(stats.blocked >= 1, 'blocked counter increments');
+            assert.equal(typeof stats.byCategory.advertising, 'number', 'per-category counters are kept');
+            requestHandler({ url: 'https://example.com/next', tabId: 1, type: 'main_frame' });
+            return messageHandler({ cmd: 'ghostleaf-stats' }, { tab: { id: 1 } });
+          }).then((stats) => assert.equal(stats.blocked, 0, 'counter resets on a new page load'));
+          for (const fn of removedListeners) fn(7);
+          assert.equal(blocked('https://doubleclick.net/ad.js', 7), true, 'removed tab configuration is discarded');
+          console.log('Passed ' + (cases.length + 10 + extra.length + 2) + ' generated request-filter runtime cases.');
+          NODE
+      - run: flutter pub get
+      - name: Scan workflow for invisible bidi controls
+        run: |
+          python3 - <<'PYSCAN'
+          from pathlib import Path
+          import os
+          import unicodedata
+          p = Path(os.environ['GITHUB_WORKFLOW_REF'].split('@')[0].split('/', 2)[2])
+          text = p.read_text(encoding='utf-8')
+          bad = [(i + 1, f'U+{ord(ch):04X}') for i, line in enumerate(text.splitlines()) for ch in line if unicodedata.category(ch) == 'Cf']
+          if bad:
+              raise SystemExit(f'Unexpected invisible format controls: {bad[:20]}')
+          print('No invisible Unicode format controls found in workflow source.')
+          PYSCAN
+      - name: Analyze Dart source
+        run: flutter analyze --no-fatal-infos
+      - name: Run Dart tests
+        run: flutter test
+      - name: Run native Kotlin security-policy tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon
+      - name: Resolve version
+        id: ver
+        env:
+          BUILD_NUMBER_OVERRIDE: ${{ inputs.build_number }}
+        run: |
+          NAME="$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' pubspec.yaml)"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF_NAME#v}" != "$NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match app version $NAME"; exit 1
+          fi
+          NUM="${BUILD_NUMBER_OVERRIDE:-$GITHUB_RUN_NUMBER}"
+          [[ "$NUM" =~ ^[0-9]+$ ]] || { echo "::error::build number must be numeric"; exit 1; }
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"; echo "number=$NUM" >> "$GITHUB_OUTPUT"
+      - name: Build split-ABI release APKs
+        run: >
+          flutter build apk --release --split-per-abi
+          --obfuscate --split-debug-info=build/symbols
+          --build-name="${{ steps.ver.outputs.name }}" --build-number="${{ steps.ver.outputs.number }}"
+          --dart-define=EXPECTED_CERT_SHA256="${{ vars.RELEASE_CERT_SHA256 }}"
+      - name: Collect pre-sign APKs
+        run: |
+          mkdir -p unsigned
+          for f in build/app/outputs/flutter-apk/app-*-release.apk; do
+            abi="$(basename "$f" | sed 's/^app-\(.*\)-release\.apk$/\1/')"
+            cp "$f" "unsigned/GhostLeaf-${{ steps.ver.outputs.name }}-${abi}.apk"
+          done
+          ls -lh unsigned
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pre-sign-apks
+          path: unsigned/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: debug-symbols
+          path: build/symbols/
+          retention-days: 30
+  sign-release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: pre-sign-apks, path: unsigned }
+      - name: Sign with apksigner
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          CERT_VAR: ${{ vars.RELEASE_CERT_SHA256 }}
+        run: |
+          mkdir -p dist
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Refusing to publish a release without the production keystore"; exit 1
+            fi
+            echo "::warning::No keystore: APKs keep Flutter's DEBUG signature (testing only; not for production)"
+            for f in unsigned/*.apk; do cp "$f" "dist/$(basename "${f%.apk}")-DEBUG-SIGNED.apk"; done
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            for required in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [ -z "${!required}" ]; then echo "::error::Missing required signing input: $required"; exit 1; fi
+            done
+            KS="$RUNNER_TEMP/release.jks"; umask 077
+            trap 'rm -f "$KS"' EXIT
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS"
+            test -s "$KS" || { echo "::error::Decoded keystore is empty"; exit 1; }
+            BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+            EXPECTED="$(printf '%s' "$CERT_VAR" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+            if [ -n "$EXPECTED" ] && ! [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::RELEASE_CERT_SHA256 must be a 64-character SHA-256 hex digest"; exit 1
+            fi
+            for f in unsigned/*.apk; do
+              out="dist/$(basename "$f")"
+              "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+                --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$out" "$f"
+              VERIFY_OUTPUT="$("$BT/apksigner" verify --verbose --print-certs "$out")"
+              printf '%s\n' "$VERIFY_OUTPUT"
+              ACTUAL="$(printf '%s\n' "$VERIFY_OUTPUT" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2); exit}')"
+              if ! [[ "$ACTUAL" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::Could not extract the signed APK certificate SHA-256 digest"; exit 1
+              fi
+              if [ -n "$EXPECTED" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+                echo "::error::Signing certificate mismatch: configured RELEASE_CERT_SHA256 does not match this APK"; exit 1
+              fi
+            done
+            if [ -z "$EXPECTED" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Set the RELEASE_CERT_SHA256 repository variable before publishing a release"; exit 1
+            fi
+            if [ -z "$EXPECTED" ]; then
+              echo "::notice::Tamper detection is not pinned yet. Set RELEASE_CERT_SHA256 to the certificate digest printed above, then rebuild."
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checksums
+        run: cd dist && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS
+      - name: Attest build provenance
+        if: steps.sign.outputs.signed == 'true' && !github.event.repository.private
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with: { subject-path: 'dist/*.apk' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: GhostLeaf-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+  publish:
+    needs: sign-release
+    if: startsWith(github.ref, 'refs/tags/v') && needs.sign-release.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: 'GhostLeaf-${{ github.run_number }}', path: dist }
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          repository: ${{ github.repository }}
+          files: dist/*
+          generate_release_notes: true
