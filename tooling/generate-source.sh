@@ -210,7 +210,8 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
       var color = textColors[Math.max(0, Math.min(4, Number(m.textColor) || 0))];
       var bg = backgrounds[Math.max(0, Math.min(4, Number(m.backgroundColor) || 0))];
       var high = m.highContrast === true;
-      if (scale === 100 && !color && !bg && !high) return;
+      var dark = m.forceDark === true;
+      if (scale === 100 && !color && !bg && !high && !dark) return;
       var factor = scale / 100;
       var textTargets = 'body :is(p,li,td,th,blockquote,figcaption,h1,h2,h3,h4,h5,h6,dd,dt)';
       var css = 'html{font-size:' + scale + '% !important;}';
@@ -218,6 +219,7 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
       css += '}';
       if (color) css += 'body,body *{color:' + color + ' !important;}';
       if (bg) css += 'html,body{background-color:' + bg + ' !important;}';
+      if (dark) { css += 'html{filter:invert(1) hue-rotate(180deg) !important;background:#fff !important;}img,picture,video,canvas,iframe,svg image,[style*="background-image"]{filter:invert(1) hue-rotate(180deg) !important;}'; }
       if (high) css += textTargets + '{text-shadow:none !important;} a{text-decoration:underline !important;}';
       accessibilityStyle = document.createElement('style');
       accessibilityStyle.setAttribute('data-ghostleaf-accessibility','true');
@@ -2979,6 +2981,8 @@ class Core(private val act: FragmentActivity) {
             "homeShortcut" -> Reply.ui(r) { tabs.homeShortcut(id, c.s("tabId")); null }
             "savePdf" -> Reply.ui(r) { tabs.savePdf(id, c.s("tabId")); null }
             "printPage" -> Reply.ui(r) { tabs.printPage(id, c.s("tabId")); null }
+            "recentlyClosed" -> Reply.ui(r) { ids.open(id); tabs.recentlyClosed(id) }
+            "reopenClosed" -> Reply.ui(r) { tabs.reopenClosed(id, c.n("index") ?: 0) }
             "pageZoom" -> Reply.ui(r) { tabs.setPageZoom(c.n("percent") ?: 100); null }
             else -> r.notImplemented()
         }
@@ -3004,7 +3008,12 @@ class Core(private val act: FragmentActivity) {
             }
             "removeReadingItem" -> Reply.io(r) { db.removeReadingItem(ids.open(id), (c.argument<Number>("rowId") ?: 0).toLong()); null }
             "history" -> Reply.io(r) { jsonToList(db.listHistory(ids.open(id), c.n("limit") ?: 200)) }
-            "clearHistory" -> Reply.io(r) { db.clearHistory(ids.open(id)); null }
+            "clearHistory" -> Reply.io(r) {
+                val i = ids.open(id)
+                val since = (c.argument<Number>("since") ?: 0L).toLong()
+                if (since > 0L) db.clearHistorySince(i, since) else db.clearHistory(i)
+                null
+            }
             "reader", "report", "probe", "rules", "rulesUpdate" -> Io.ui {
                 try {
                     tabs.askPage(id, c.s("tabId"), c.method) { res ->
@@ -3073,6 +3082,11 @@ class Core(private val act: FragmentActivity) {
             "setPermission" -> Reply.io(r) { db.setPermission(ids.open(id), c.s("origin"), c.s("perm"), if (c.b("allow", false)) 1 else 0); null }
             "removePermission" -> Reply.io(r) { db.removePermission(ids.open(id), c.s("key"), c.s("perm")); null }
             "clearData" -> Reply.ui(r) { clearIdentityData(id, c.argument<String>("confirm")); null }
+            "clearSiteData" -> Reply.ui(r) {
+                val i = ids.open(id)
+                GeckoHost.peek()?.storageController?.clearDataForSessionContext(i.contextId)
+                null
+            }
             "panic" -> Reply.ui(r) { panic(c.s("mode"), id, c.argument<String>("confirm")) }
             else -> r.notImplemented()
         }
@@ -3645,6 +3659,9 @@ class IdentityDb(ctx: Context, private val keys: KeyVault) :
     }
     fun clearHistory(i: Identity) {
         writableDatabase.delete("identity_history", "identity_id=?", arrayOf(i.id))
+    }
+    fun clearHistorySince(i: Identity, sinceMillis: Long) {
+        writableDatabase.delete("identity_history", "identity_id=? AND visited>=?", arrayOf(i.id, sinceMillis.toString()))
     }
     fun getPermission(i: Identity, origin: String, perm: String): Int? {
         val h = keys.hmacHex(keys.key(i.id, i.wrappedKey), origin)
@@ -4601,6 +4618,11 @@ class MainActivity : FlutterFragmentActivity() {
                 vault.readEntry(call.argument<String>("id") ?: "", call.argument<Int>("max") ?: 0)
             }
             "vaultExport" -> startExport(call.argument<String>("id") ?: "", result)
+            "vaultSaveToDevice" -> async(result) { saveToDevice(call.argument<String>("id") ?: "") }
+            "defaultBrowser" -> requestDefaultBrowser(result)
+            "voiceSearch" -> startVoice(result)
+            "saveTextFile" -> startTextSave(call.argument<String>("name") ?: "file.txt", call.argument<String>("mime") ?: "text/plain", call.argument<String>("text") ?: "", result)
+            "pickTextFile" -> startTextPick(result)
             "privateDnsMode" -> result.success(
                 Settings.Global.getString(contentResolver, "private_dns_mode") ?: "unknown"
             )
@@ -4610,6 +4632,100 @@ class MainActivity : FlutterFragmentActivity() {
             }
             "integrity" -> async(result) { IntegrityChecker.run(applicationContext, call.argument<String>("expected") ?: "") }
             else -> result.notImplemented()
+        }
+    }
+    /** Saves a decrypted copy into the shared Movies, Music, Pictures or Download folder (Android 10 and newer). Returns the folder, or "" when the caller should use the file picker instead. */
+    private fun saveToDevice(id: String): String {
+        if (android.os.Build.VERSION.SDK_INT < 29) return ""
+        val name = vault.entryName(id)
+        val mime = vault.entryMime(id)
+        val vol = android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
+        val collection: Uri
+        val dir: String
+        if (mime.startsWith("video/")) {
+            collection = android.provider.MediaStore.Video.Media.getContentUri(vol); dir = "Movies"
+        } else if (mime.startsWith("audio/")) {
+            collection = android.provider.MediaStore.Audio.Media.getContentUri(vol); dir = "Music"
+        } else if (mime.startsWith("image/")) {
+            collection = android.provider.MediaStore.Images.Media.getContentUri(vol); dir = "Pictures"
+        } else {
+            collection = android.provider.MediaStore.Downloads.getContentUri(vol); dir = "Download"
+        }
+        val values = android.content.ContentValues()
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, dir + "/GhostLeaf")
+        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+        val uri = contentResolver.insert(collection, values) ?: throw java.io.IOException("cannot create the file")
+        try {
+            contentResolver.openOutputStream(uri, "w")?.use { vault.exportTo(id, it) } ?: throw java.io.IOException("cannot open the file")
+            val done = android.content.ContentValues()
+            done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            try { contentResolver.delete(uri, null, null) } catch (_: Exception) { }
+            throw e
+        }
+        return dir + "/GhostLeaf"
+    }
+    private var voiceResult: MethodChannel.Result? = null
+    private fun startVoice(result: MethodChannel.Result) {
+        if (voiceResult != null) { result.success(""); return }
+        try {
+            val i = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            voiceResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_VOICE)
+        } catch (e: Exception) {
+            voiceResult = null
+            result.success("")
+        }
+    }
+    private var textResult: MethodChannel.Result? = null
+    private var pendingText: String = ""
+    private fun startTextSave(name: String, mime: String, text: String, result: MethodChannel.Result) {
+        if (textResult != null) { result.error("BUSY", "Another file action is open", null); return }
+        textResult = result
+        pendingText = text
+        try {
+            val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE, name)
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_TEXT_SAVE)
+        } catch (e: Exception) {
+            textResult = null
+            result.success(false)
+        }
+    }
+    private fun startTextPick(result: MethodChannel.Result) {
+        if (textResult != null) { result.error("BUSY", "Another file action is open", null); return }
+        textResult = result
+        try {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_TEXT_PICK)
+        } catch (e: Exception) {
+            textResult = null
+            result.success("")
+        }
+    }
+    private fun requestDefaultBrowser(result: MethodChannel.Result) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                    if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) { result.success("already"); return }
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), REQ_ROLE)
+                    result.success("requested")
+                    return
+                }
+            }
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            result.success("settings")
+        } catch (e: Exception) {
+            result.success("failed")
         }
     }
     private fun startExport(id: String, result: MethodChannel.Result) {
@@ -4646,6 +4762,55 @@ class MainActivity : FlutterFragmentActivity() {
                     contentResolver.openOutputStream(uri, "w")?.use { out -> stream.use { it.copyTo(out) } } != null
                 } catch (e: Exception) { false }
                 runOnUiThread { android.widget.Toast.makeText(this, if (ok) "PDF saved" else "Could not save the PDF", android.widget.Toast.LENGTH_SHORT).show() }
+            }
+            return
+        }
+        if (requestCode == REQ_VOICE) {
+            val res = voiceResult
+            voiceResult = null
+            val heard = if (resultCode == RESULT_OK) data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null
+            res?.success(heard ?: "")
+            return
+        }
+        if (requestCode == REQ_TEXT_SAVE) {
+            val res = textResult
+            val text = pendingText
+            textResult = null
+            pendingText = ""
+            val uri = data?.data
+            if (res == null) return
+            if (resultCode != RESULT_OK || uri == null) { res.success(false); return }
+            worker.execute {
+                val ok = try {
+                    contentResolver.openOutputStream(uri, "w")?.use { it.write(text.toByteArray(Charsets.UTF_8)) } != null
+                } catch (e: Exception) { false }
+                runOnUiThread { res.success(ok) }
+            }
+            return
+        }
+        if (requestCode == REQ_TEXT_PICK) {
+            val res = textResult
+            textResult = null
+            val uri = data?.data
+            if (res == null) return
+            if (resultCode != RESULT_OK || uri == null) { res.success(""); return }
+            worker.execute {
+                val text = try {
+                    contentResolver.openInputStream(uri)?.use { ins ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(32 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 5 * 1024 * 1024) { out.reset(); break }
+                            out.write(buf, 0, n)
+                        }
+                        String(out.toByteArray(), Charsets.UTF_8)
+                    } ?: ""
+                } catch (e: Exception) { "" }
+                runOnUiThread { res.success(text) }
             }
             return
         }
@@ -4695,6 +4860,10 @@ class MainActivity : FlutterFragmentActivity() {
         private const val REQ_PERM = 7102
         private const val REQ_FILE = 7103
         private const val REQ_PDF = 7104
+        private const val REQ_ROLE = 7105
+        private const val REQ_VOICE = 7106
+        private const val REQ_TEXT_SAVE = 7107
+        private const val REQ_TEXT_PICK = 7108
     }
 }
 GHOSTLEAF_EOF
@@ -4875,6 +5044,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             .put("textColor", prefs.getInt("flutter.webTextColor", 0))
             .put("backgroundColor", prefs.getInt("flutter.webBackgroundColor", 0))
             .put("highContrast", prefs.getBoolean("flutter.webHighContrast", false))
+            .put("forceDark", prefs.getBoolean("flutter.webForceDark", false))
     }
     fun updateAccessibility(identityId: String) {
         if (identityId.isNotEmpty()) ids.open(identityId)
@@ -4964,6 +5134,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         val i = ids.open(tab.identityId)
         val s = newSession(i, tab)
         wire(tab, s, i)
+        activity?.let { a -> try { s.selectionActionDelegate = org.mozilla.geckoview.BasicSelectionActionDelegate(a) } catch (e: Exception) { CrashDiagnostics.record("selection_delegate_failed", e) } }
         tab.session = s
         CrashDiagnostics.record("gecko_session_open_begin")
         s.open(GeckoHost.get(ctx))
@@ -5360,6 +5531,11 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     private fun mediaPlaying(tabId: String, playing: Boolean) {
         if (playing) playingTabs.add(tabId) else playingTabs.remove(tabId)
         val act = activity ?: return
+        if (playing && android.os.Build.VERSION.SDK_INT >= 33 && !askedNotifications &&
+            act.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            askedNotifications = true
+            try { act.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7110) } catch (e: Exception) { }
+        }
         try {
             val intent = android.content.Intent(act, MediaPlaybackService::class.java)
             if (playingTabs.isNotEmpty()) act.startForegroundService(intent) else act.stopService(intent)
@@ -5367,6 +5543,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             android.util.Log.w("GhostLeaf", "Background playback service could not change state: " + e.javaClass.simpleName)
         }
     }
+    private var askedNotifications = false
     private val playingTabs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     fun sharePage(identityId: String, tabId: String) {
         val t = owned(identityId, tabId)
@@ -5506,10 +5683,21 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 open(identityId, link, switchTo = false)
                 android.widget.Toast.makeText(act, "Opened in a background tab", android.widget.Toast.LENGTH_SHORT).show()
             })
+            actions.add("Open link in this tab" to { navigate(identityId, tabId, link) })
             actions.add("Copy link" to {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("Link", link))
             })
+            if (link.startsWith("https://") && !GeckoHost.flag(ctx, "useTor", false)) {
+                actions.add("Download link" to {
+                    val raw = link.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                    val fileName = raw.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(120).ifEmpty { "download" }
+                    EventHub.emit("download", mapOf(
+                        "identityId" to identityId, "tabId" to tabId, "token" to "", "url" to link,
+                        "name" to fileName, "mime" to "", "length" to -1L, "direct" to true,
+                    ))
+                })
+            }
             actions.add("Share link" to {
                 val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                     type = "text/plain"; putExtra(android.content.Intent.EXTRA_TEXT, link)
@@ -5520,6 +5708,10 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         if (media != null) {
             val label = if (image) "image" else "media"
             actions.add("Open $label in new tab" to { open(identityId, media) })
+            actions.add("Copy $label address" to {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Address", media))
+            })
             if (image) {
                 actions.add("Download image" to {
                     // Never use Android's system DownloadManager here: it sits outside this identity's
@@ -5676,9 +5868,26 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         persistSoon(identityId)
         changedList(identityId)
     }
+    private class ClosedTab(val url: String, val title: String)
+    private val closedTabs = HashMap<String, ArrayList<ClosedTab>>()
+    fun recentlyClosed(identityId: String): List<Map<String, Any?>> =
+        (closedTabs[identityId] ?: ArrayList<ClosedTab>()).map { mapOf("url" to it.url, "title" to it.title) }
+    fun reopenClosed(identityId: String, index: Int): Map<String, Any?> {
+        val list = closedTabs[identityId] ?: return emptyMap()
+        if (index < 0 || index >= list.size) return emptyMap()
+        val c = list.removeAt(index)
+        val t = open(identityId, c.url, true)
+        return mapOf("id" to t.id)
+    }
+    fun forgetClosedTabs() { closedTabs.clear() }
     fun closeTab(identityId: String, tabId: String) {
         val t = tabs[tabId] ?: return
         if (t.identityId != identityId) return
+        if (t.url.isNotBlank() && !t.url.startsWith("about:") && ids.find(identityId)?.temporary == false) {
+            val list = closedTabs.getOrPut(identityId) { ArrayList() }
+            list.add(0, ClosedTab(t.url, t.title))
+            while (list.size > 15) list.removeAt(list.size - 1)
+        }
         tabs.remove(tabId)
         try { t.session?.close() } catch (e: Exception) { }
         t.session = null
@@ -5694,6 +5903,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }
     }
     fun closeAllOf(identityId: String) {
+        closedTabs.remove(identityId)
         for (t in tabsOf(identityId)) {
             tabs.remove(t.id)
             try { t.session?.close() } catch (e: Exception) { }
@@ -5708,6 +5918,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     }
     /** Panic / lock-all: persists, then frees every session of permanent identities (state stays encrypted on disk). */
     fun releaseAllPermanent() {
+        forgetClosedTabs()
         persistAll()
         for (t in tabs.values.toList()) {
             if (ids.find(t.identityId)?.temporary == false) suspend(t)
@@ -6637,7 +6848,7 @@ const Set<String> kTrackingParamNames = {
   '_gl', 'trk', 'trkcampaign', 'sc_cid', 'fbadid',
 };
 const List<String> kTrackingParamPrefixes = ['utm_', 'mtm_', 'pk_', 'hsa_', 'pf_rd_', 'pd_rd_'];
-enum SearchEngine { duckDuckGo, brave, startpage, searxng }
+enum SearchEngine { duckDuckGo, brave, startpage, searxng, google, bing, ecosia }
 extension SearchEngineInfo on SearchEngine {
   String get label {
     switch (this) {
@@ -6649,6 +6860,12 @@ extension SearchEngineInfo on SearchEngine {
         return 'Startpage';
       case SearchEngine.searxng:
         return 'SearXNG (your instance)';
+      case SearchEngine.google:
+        return 'Google';
+      case SearchEngine.bing:
+        return 'Bing';
+      case SearchEngine.ecosia:
+        return 'Ecosia';
     }
   }
 }
@@ -6823,6 +7040,12 @@ class SecurityShield {
         return 'https://www.startpage.com';
       case SearchEngine.searxng:
         return parseSearxBase(searxBase)?.toString() ?? homeUrl;
+      case SearchEngine.google:
+        return 'https://www.google.com';
+      case SearchEngine.bing:
+        return 'https://www.bing.com';
+      case SearchEngine.ecosia:
+        return 'https://www.ecosia.org';
       case SearchEngine.duckDuckGo:
         return homeUrl;
     }
@@ -6837,6 +7060,12 @@ class SecurityShield {
         final base = parseSearxBase(searxBase);
         if (base != null) return base.replace(path: '/search', queryParameters: {'q': query});
         return Uri.https(_searchHost, '/', {'q': query});
+      case SearchEngine.google:
+        return Uri.https('www.google.com', '/search', {'q': query});
+      case SearchEngine.bing:
+        return Uri.https('www.bing.com', '/search', {'q': query});
+      case SearchEngine.ecosia:
+        return Uri.https('www.ecosia.org', '/search', {'q': query});
       case SearchEngine.duckDuckGo:
         return Uri.https(_searchHost, '/', {'q': query});
     }
@@ -7997,6 +8226,11 @@ class GeckoApi {
   static Future<void> sharePage(String identityId, String tabId) => _call(_tabs, 'sharePage', {'identityId': identityId, 'tabId': tabId});
   static Future<void> homeShortcut(String identityId, String tabId) => _call(_tabs, 'homeShortcut', {'identityId': identityId, 'tabId': tabId});
   static Future<void> savePdf(String identityId, String tabId) => _call(_tabs, 'savePdf', {'identityId': identityId, 'tabId': tabId});
+  static Future<List<Map<Object?, Object?>>> recentlyClosed(String identityId) async => _rows(await _call(_tabs, 'recentlyClosed', {'identityId': identityId}));
+  static Future<String?> reopenClosed(String identityId, int index) async {
+    final d = await _call(_tabs, 'reopenClosed', {'identityId': identityId, 'index': index});
+    return d is Map && d['id'] != null ? d['id'].toString() : null;
+  }
   static Future<void> printPage(String identityId, String tabId) => _call(_tabs, 'printPage', {'identityId': identityId, 'tabId': tabId});
   static Future<Map<Object?, Object?>> ytFormats(String identityId, String tabId, String videoId) async {
     final d = await _call(_browser, 'ytFormats', {'identityId': identityId, 'tabId': tabId, 'videoId': videoId});
@@ -8020,7 +8254,8 @@ class GeckoApi {
   static Future<void> removeReadingItem(String identityId, int rowId) =>
       _call(_browser, 'removeReadingItem', {'identityId': identityId, 'rowId': rowId});
   static Future<List<Map<Object?, Object?>>> history(String identityId) async => _rows(await _call(_browser, 'history', {'identityId': identityId, 'limit': 200}));
-  static Future<void> clearHistory(String identityId) => _call(_browser, 'clearHistory', {'identityId': identityId});
+  static Future<void> clearHistory(String identityId, {int sinceMillis = 0}) => _call(_browser, 'clearHistory', {'identityId': identityId, 'since': sinceMillis});
+  static Future<void> clearSiteData(String identityId) => _call(_privacy, 'clearSiteData', {'identityId': identityId});
   static Future<Map<Object?, Object?>> pageTool(String identityId, String tabId, String which) async {
     final d = await _call(_browser, which, {'identityId': identityId, 'tabId': tabId});
     return d is Map ? Map<Object?, Object?>.from(d) : const <Object?, Object?>{};
@@ -8529,6 +8764,36 @@ class NativeBridge {
     await _ch.invokeMethod<void>('vaultWipe');
   }
   static Future<String> privateDnsMode() async => await _ch.invokeMethod<String>('privateDnsMode') ?? 'unknown';
+  static Future<String> voiceSearch() async {
+    try {
+      return await _ch.invokeMethod<String>('voiceSearch') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+  static Future<bool> saveTextFile(String name, String mime, String text) async {
+    try {
+      return await _ch.invokeMethod<bool>('saveTextFile', <String, dynamic>{'name': name, 'mime': mime, 'text': text}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+  static Future<String> pickTextFile() async {
+    try {
+      return await _ch.invokeMethod<String>('pickTextFile') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+  static Future<String> defaultBrowser() async {
+    try {
+      return await _ch.invokeMethod<String>('defaultBrowser') ?? 'failed';
+    } catch (_) {
+      return 'failed';
+    }
+  }
+  static Future<String> vaultSaveToDevice(String id) async =>
+      await _ch.invokeMethod<String>('vaultSaveToDevice', <String, dynamic>{'id': id}) ?? '';
   static Future<void> openNetworkSettings() async {
     await _ch.invokeMethod<void>('openNetworkSettings');
   }
@@ -8684,6 +8949,14 @@ class AppSettings extends ChangeNotifier {
   Future<void> setAppLock(bool v) => _set('appLock', v);
   bool get restoreSession => _p.getBool('restoreSession') ?? false;
   Future<void> setRestoreSession(bool v) => _set('restoreSession', v);
+  bool get clearOnExit => _p.getBool('clearOnExit') ?? false;
+  Future<void> setClearOnExit(bool v) => _set('clearOnExit', v);
+  bool get webForceDark => _p.getBool('webForceDark') ?? false;
+  Future<void> setWebForceDark(bool v) => _set('webForceDark', v);
+  bool get searchSuggestions => _p.getBool('searchSuggestions') ?? false;
+  Future<void> setSearchSuggestions(bool v) => _set('searchSuggestions', v);
+  String get homepage => _p.getString('homepage') ?? '';
+  Future<void> setHomepage(String v) => _set('homepage', v.trim());
   bool get showLibrary => _p.getBool('showLibrary') ?? false;
   Future<void> setShowLibrary(bool v) => _set('showLibrary', v);
   bool get showRecentlyVisited => _p.getBool('showRecentlyVisited') ?? false;
@@ -8824,6 +9097,8 @@ GHOSTLEAF_EOF
 mkdir -p "$(dirname lib/ui/browser_screen.dart)"
 cat > lib/ui/browser_screen.dart <<'GHOSTLEAF_EOF'
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show HttpClient;
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8841,6 +9116,12 @@ import 'identity_screens.dart';
 import 'screens.dart';
 import 'vault_screens.dart';
 const String _kExpectedCert = String.fromEnvironment('EXPECTED_CERT_SHA256');
+class _Suggestion {
+  const _Suggestion(this.text, this.title, this.isPage);
+  final String text;
+  final String title;
+  final bool isPage;
+}
 class BrowserScreen extends StatefulWidget {
   const BrowserScreen({super.key, required this.settings});
   final AppSettings settings;
@@ -8873,6 +9154,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _c.fullscreen.addListener(_onFullscreen);
     _c.securityWarning.addListener(_onSecurityWarning);
     _c.toast.addListener(_onToast);
+    _urlFocus.addListener(_onUrlFocus);
     unawaited(_boot());
   }
   @override
@@ -8886,6 +9168,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _c.fullscreen.removeListener(_onFullscreen);
     _c.securityWarning.removeListener(_onSecurityWarning);
     _c.toast.removeListener(_onToast);
+    _urlFocus.removeListener(_onUrlFocus);
+    _tabFilter.dispose();
+    _suggTimer?.cancel();
     _c.dispose();
     _downloads.dispose();
     _stats.dispose();
@@ -8905,7 +9190,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (homeIdentity != null) _homeHistory = GeckoApi.history(homeIdentity);
     if (mounted) setState(() { _booted = true; _showHome = true; });
     final incoming = await NativeBridge.takeIncomingUrl();
-    if (incoming != null && incoming.isNotEmpty && mounted) unawaited(_openIncoming(incoming));
+    if (incoming != null && incoming.isNotEmpty && mounted) {
+      unawaited(_openIncoming(incoming));
+    } else if (_s.homepage.isNotEmpty && mounted && _c.activeId != null && _c.tabs.isEmpty) {
+      unawaited(_navigateFromHome(_s.homepage));
+    }
   }
   void _onIncomingUrl() {
     final u = _c.incomingUrl.value;
@@ -9054,7 +9343,134 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       }
     }
   }
+  List<_Suggestion> _sugg = const <_Suggestion>[];
+  Timer? _suggTimer;
+  void _onUrlFocus() {
+    if (!_urlFocus.hasFocus) _sugg = const <_Suggestion>[];
+    if (mounted) setState(() {});
+  }
+  void _onUrlChanged(String q) {
+    _suggTimer?.cancel();
+    final text = q.trim();
+    if (text.isEmpty) {
+      if (_sugg.isNotEmpty && mounted) setState(() => _sugg = const <_Suggestion>[]);
+      return;
+    }
+    _suggTimer = Timer(const Duration(milliseconds: 200), () => unawaited(_loadSuggestions(text)));
+  }
+  Future<void> _loadSuggestions(String text) async {
+    final out = <_Suggestion>[];
+    final id = _c.activeId;
+    if (id != null) {
+      try {
+        final rows = await GeckoApi.history(id);
+        final low = text.toLowerCase();
+        final seen = <String>{};
+        for (final r in rows) {
+          final url = (r['url'] ?? '').toString();
+          final title = (r['title'] ?? '').toString();
+          if (url.isEmpty || !seen.add(url)) continue;
+          if (url.toLowerCase().contains(low) || title.toLowerCase().contains(low)) {
+            out.add(_Suggestion(url, title.isEmpty ? url : title, true));
+            if (out.length >= 4) break;
+          }
+        }
+      } catch (_) {/* history unavailable */}
+    }
+    if (_s.searchSuggestions && !_s.useTor && !text.contains('://')) {
+      final remote = await _fetchSuggestions(text);
+      for (final r in remote) {
+        if (out.length >= 9) break;
+        out.add(_Suggestion(r, r, false));
+      }
+    }
+    if (!mounted || _urlCtl.text.trim() != text || !_urlFocus.hasFocus) return;
+    setState(() => _sugg = out);
+  }
+  /// Sends the typed text to the chosen search engine, only when the person turned suggestions on.
+  Future<List<String>> _fetchSuggestions(String text) async {
+    final Uri u;
+    switch (_s.searchEngine) {
+      case SearchEngine.duckDuckGo:
+        u = Uri.https('duckduckgo.com', '/ac/', {'q': text, 'type': 'list'});
+        break;
+      case SearchEngine.brave:
+        u = Uri.https('search.brave.com', '/api/suggest', {'q': text});
+        break;
+      case SearchEngine.google:
+        u = Uri.https('suggestqueries.google.com', '/complete/search', {'client': 'firefox', 'q': text});
+        break;
+      case SearchEngine.bing:
+        u = Uri.https('api.bing.com', '/osjson.aspx', {'query': text});
+        break;
+      case SearchEngine.ecosia:
+        u = Uri.https('ac.ecosia.org', '/autocomplete', {'q': text, 'type': 'list'});
+        break;
+      case SearchEngine.startpage:
+      case SearchEngine.searxng:
+        return const <String>[];
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final req = await client.getUrl(u).timeout(const Duration(seconds: 3));
+      req.headers.set('Accept', 'application/json');
+      final res = await req.close().timeout(const Duration(seconds: 3));
+      if (res.statusCode != 200) return const <String>[];
+      final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 3));
+      final data = jsonDecode(body);
+      final out = <String>[];
+      if (data is List && data.length > 1 && data[1] is List) {
+        for (final e in data[1] as List) {
+          if (e is String) {
+            out.add(e);
+          } else if (e is Map && e['phrase'] != null) {
+            out.add(e['phrase'].toString());
+          } else if (e is Map && e['q'] != null) {
+            out.add(e['q'].toString());
+          }
+        }
+      }
+      return out.where((e) => e.trim().isNotEmpty && e.length < 120).take(6).toList();
+    } catch (_) {
+      return const <String>[];
+    } finally {
+      client.close(force: true);
+    }
+  }
+  Widget _suggestionList() {
+    return Container(
+      color: kBar,
+      child: ListView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        children: [
+          for (final sg in _sugg)
+            ListTile(
+              dense: true,
+              leading: Icon(sg.isPage ? Icons.history : Icons.search, size: 18, color: sg.isPage ? kGreen : Colors.white54),
+              title: Text(sg.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
+              subtitle: sg.isPage ? Text(sg.text, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)) : null,
+              trailing: IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Use in address bar',
+                icon: const Icon(Icons.north_west, size: 16),
+                onPressed: () {
+                  _urlCtl.text = sg.isPage ? sg.text : sg.title;
+                  _urlCtl.selection = TextSelection.collapsed(offset: _urlCtl.text.length);
+                  _onUrlChanged(_urlCtl.text);
+                },
+              ),
+              onTap: () {
+                final pick = sg.isPage ? sg.text : sg.title;
+                _sugg = const <_Suggestion>[];
+                unawaited(_submit(pick));
+              },
+            ),
+        ],
+      ),
+    );
+  }
   Future<void> _submit(String text) async {
+    _sugg = const <_Suggestion>[];
     _urlFocus.unfocus();
     final url = SecurityShield.normalizeUserInput(text, engine: _s.searchEngine, searxBase: _s.searxBase);
     if (mounted) setState(() => _showHome = false);
@@ -9064,6 +9480,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   }
   Future<void> _home() async {
     _urlFocus.unfocus();
+    final hp = _s.homepage;
+    if (hp.isNotEmpty && _c.activeId != null) {
+      await _navigateFromHome(hp);
+      return;
+    }
     final id = _c.activeId;
     if (id != null) _homeHistory = GeckoApi.history(id);
     if (mounted) {
@@ -9084,9 +9505,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   }
   Future<void> _showMoreSheet() => _showActionSheet('More', const [
         ('newTab', Icons.add_box_outlined, 'New tab'),
+        ('reopenClosed', Icons.restore_from_trash_outlined, 'Reopen closed tab'),
         ('bookmark', Icons.bookmark_add_outlined, 'Bookmark this page'),
         ('pageTools', Icons.web_outlined, 'Page tools  ›'),
         ('history', Icons.history, 'History'),
+        ('clearBrowsing', Icons.cleaning_services_outlined, 'Clear browsing data'),
         ('readingList', Icons.bookmark_added_outlined, 'Reading list'),
         ('downloads', Icons.download_outlined, 'Downloads and vault'),
         ('passwords', Icons.key_outlined, 'Password vault'),
@@ -9334,6 +9757,117 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     try {
       final enabled = await GeckoApi.toggleDesktopMode(id, tab.id);
       _toast(enabled ? 'Desktop site requested. Reloading page…' : 'Mobile site requested. Reloading page…');
+    } on NativeFailure catch (e) {
+      _toast(e.toString());
+    }
+  }
+  Future<void> _clearBrowsingData() async {
+    final id = _c.activeId;
+    if (id == null) return;
+    var history = true;
+    var site = false;
+    var range = 1;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => AlertDialog(
+          title: const Text('Clear browsing data'),
+          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            DropdownButton<int>(
+              value: range,
+              isExpanded: true,
+              items: const [
+                DropdownMenuItem(value: 0, child: Text('Last hour')),
+                DropdownMenuItem(value: 1, child: Text('Last 24 hours')),
+                DropdownMenuItem(value: 2, child: Text('Last 7 days')),
+                DropdownMenuItem(value: 3, child: Text('All time')),
+              ],
+              onChanged: (v) => set(() => range = v ?? range),
+            ),
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              value: history,
+              onChanged: (v) => set(() => history = v ?? false),
+              title: const Text('Browsing history'),
+            ),
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              value: site,
+              onChanged: (v) => set(() => site = v ?? false),
+              title: const Text('Cookies, site data and cache'),
+              subtitle: const Text('Always clears everything for this identity and signs you out of sites, whatever the time range.', style: TextStyle(fontSize: 11)),
+            ),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: history || site ? () => Navigator.pop(ctx, true) : null, child: const Text('Clear')),
+          ],
+        ),
+      ),
+    );
+    if (go != true) return;
+    try {
+      if (history) {
+        final spans = <int>[3600000, 86400000, 604800000, 0];
+        final span = spans[range];
+        await GeckoApi.clearHistory(id, sinceMillis: span == 0 ? 0 : DateTime.now().millisecondsSinceEpoch - span);
+        _homeHistory = GeckoApi.history(id);
+      }
+      if (site) await GeckoApi.clearSiteData(id);
+      if (mounted) setState(() {});
+      _toast('Browsing data cleared');
+    } on NativeFailure catch (e) {
+      _toast(e.toString());
+    }
+  }
+  Future<void> _showRecentlyClosed({bool reopenLatest = false}) async {
+    final id = _c.activeId;
+    if (id == null) return;
+    List<Map<Object?, Object?>> rows;
+    try {
+      rows = await GeckoApi.recentlyClosed(id);
+    } on NativeFailure catch (e) {
+      return _toast(e.toString());
+    }
+    if (!mounted) return;
+    if (rows.isEmpty) return _toast('No recently closed tabs');
+    var index = 0;
+    if (!reopenLatest) {
+      final pick = await showModalBottomSheet<int>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: kBar,
+        builder: (ctx) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Padding(padding: EdgeInsets.fromLTRB(20, 16, 20, 8), child: Text('Recently closed', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+              Flexible(
+                child: ListView(shrinkWrap: true, children: [
+                  for (var k = 0; k < rows.length; k++)
+                    ListTile(
+                      leading: Icon(Icons.history_toggle_off, color: kGreen),
+                      title: Text(((rows[k]['title'] ?? '').toString().trim().isEmpty ? (rows[k]['url'] ?? '').toString() : (rows[k]['title'] ?? '').toString()), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(Uri.tryParse((rows[k]['url'] ?? '').toString())?.host ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      onTap: () => Navigator.pop(ctx, k),
+                    ),
+                ]),
+              ),
+            ]),
+          ),
+        ),
+      );
+      if (pick == null) return;
+      index = pick;
+    }
+    try {
+      final tid = await GeckoApi.reopenClosed(id, index);
+      if (tid == null) return _toast('That tab could not be reopened');
+      await _c.loadTabs();
+      await _c.selectTab(tid);
+      if (mounted) setState(() => _showHome = false);
     } on NativeFailure catch (e) {
       _toast(e.toString());
     }
@@ -9656,7 +10190,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       await _c.closeTab(tab.id);
     }
   }
+  final ValueNotifier<String> _tabFilter = ValueNotifier<String>('');
   Future<void> _showTabs() async {
+    _tabFilter.value = '';
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -9666,7 +10202,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         initialChildSize: 0.68,
         maxChildSize: 0.96,
         builder: (ctx, scroll) => ListenableBuilder(
-          listenable: _c,
+          listenable: Listenable.merge([_c, _tabFilter]),
           builder: (ctx, _) => ListView(controller: scroll, children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
@@ -9684,6 +10220,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                 ]),
                 Row(children: [
                   TextButton(onPressed: _c.selectedTabId == null || _c.tabs.length < 2 ? null : () => unawaited(_closeOtherTabs(_c.selectedTabId!)), child: const Text('Close others')),
+                  TextButton(onPressed: () {
+                    Navigator.pop(ctx);
+                    unawaited(_showRecentlyClosed());
+                  }, child: const Text('Recently closed')),
                   const Spacer(),
                   TextButton(onPressed: _c.tabs.isEmpty ? null : () {
                     Navigator.pop(ctx);
@@ -9692,6 +10232,14 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                 ]),
               ]),
             ),
+            if (_c.tabs.length >= 4)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: TextField(
+                  decoration: const InputDecoration(isDense: true, prefixIcon: Icon(Icons.search, size: 18), hintText: 'Search tabs'),
+                  onChanged: (v) => _tabFilter.value = v.trim().toLowerCase(),
+                ),
+              ),
             if (_c.tabs.isEmpty)
               const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('No open tabs. Create a new tab to start browsing.'))),
             GridView.count(
@@ -9703,7 +10251,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
               mainAxisSpacing: 10,
               childAspectRatio: 1.18,
               children: [
-                for (final t in _c.tabs)
+                for (final t in _c.tabs.where((x) => _tabFilter.value.isEmpty || x.label.toLowerCase().contains(_tabFilter.value) || x.url.toLowerCase().contains(_tabFilter.value)))
                   Card(
                     color: t.id == _c.selectedTabId ? const Color(0xFF1D3432) : kCard,
                     clipBehavior: Clip.antiAlias,
@@ -9756,6 +10304,12 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _c.newTab();
       case 'pageTools':
         return _showPageTools();
+      case 'clearBrowsing':
+        return _clearBrowsingData();
+      case 'reopenClosed':
+        return _showRecentlyClosed(reopenLatest: true);
+      case 'recentlyClosed':
+        return _showRecentlyClosed();
       case 'bookmark':
         return _bookmarkThis();
       case 'bookmarks':
@@ -9874,6 +10428,13 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ),
     );
     if (leave != true || !mounted) return;
+    final exitId = _c.activeId;
+    if (_s.clearOnExit && exitId != null) {
+      try {
+        await GeckoApi.clearHistory(exitId);
+        await GeckoApi.clearSiteData(exitId);
+      } catch (_) {/* best effort */}
+    }
     _urlFocus.unfocus();
     setState(() {
       _showHome = true;
@@ -9998,7 +10559,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                           style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w600))),
                     ]),
                   ),
-                Expanded(child: _body(a, t)),
+                Expanded(child: _urlFocus.hasFocus && _sugg.isNotEmpty ? _suggestionList() : _body(a, t)),
                 _bottomBar(a, t),
               ]),
             ),
@@ -10104,6 +10665,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             textInputAction: TextInputAction.go,
             style: const TextStyle(fontSize: 14),
             onSubmitted: _submit,
+            onChanged: _onUrlChanged,
             onTap: () => _urlCtl.selection = TextSelection(baseOffset: 0, extentOffset: _urlCtl.text.length),
             decoration: InputDecoration(
               isDense: true,
@@ -10112,7 +10674,13 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
               hintText: 'Search or enter address',
               prefixIcon: Icon(t != null && t.secure ? Icons.lock : Icons.lock_open, size: 16, color: t != null && t.secure ? kGreen : Colors.white38),
               prefixIconConstraints: const BoxConstraints(minWidth: 32),
-              suffixIcon: t == null || _showHome ? null : IconButton(tooltip: t.loading ? 'Stop loading' : 'Refresh', visualDensity: VisualDensity.compact, icon: Icon(t.loading ? Icons.close : Icons.refresh, size: 19), onPressed: a == null || a.isLocked ? null : () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload)),
+              suffixIcon: t == null || _showHome ? IconButton(tooltip: 'Voice search', visualDensity: VisualDensity.compact, icon: const Icon(Icons.mic_none, size: 19), onPressed: a == null || a.isLocked ? null : () async {
+                final heard = await NativeBridge.voiceSearch();
+                if (heard.trim().isNotEmpty && mounted) {
+                  _urlCtl.text = heard.trim();
+                  unawaited(_submit(heard.trim()));
+                }
+              }) : IconButton(tooltip: t.loading ? 'Stop loading' : 'Refresh', visualDensity: VisualDensity.compact, icon: Icon(t.loading ? Icons.close : Icons.refresh, size: 19), onPressed: a == null || a.isLocked ? null : () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload)),
               border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none),
               contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             ),
@@ -11221,6 +11789,11 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       if (!ok) return;
     }
     try {
+      final where = await NativeBridge.vaultSaveToDevice(e.id);
+      if (where.isNotEmpty) {
+        _toast('Saved to $where on your phone.');
+        return;
+      }
       final saved = await NativeBridge.vaultExport(e.id);
       _toast(saved ? 'Decrypted copy saved.' : 'Export cancelled.');
     } catch (_) {
@@ -11525,6 +12098,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _header('Search'),
           _dropdown<SearchEngine>('Search engine', s.searchEngine,
               {for (final e in SearchEngine.values) e: e.label}, s.setSearchEngine),
+          SwitchListTile(
+            title: const Text('Clear history and site data on exit'),
+            subtitle: const Text('When you exit GhostLeaf from its menu, the current identity\'s history, cookies and cache are erased.'),
+            value: s.clearOnExit,
+            onChanged: s.setClearOnExit,
+          ),
+          SwitchListTile(
+            title: const Text('Search suggestions'),
+            subtitle: const Text('OFF by default. When on, what you type in the address bar is sent to your search engine to get suggestions. Not used with Tor. Matches from your own history always show.'),
+            value: s.searchSuggestions,
+            onChanged: s.setSearchSuggestions,
+          ),
+          ListTile(
+            title: const Text('Homepage'),
+            subtitle: Text(s.homepage.isEmpty ? 'GhostLeaf Home screen (default)' : s.homepage),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () async {
+              final ctl = TextEditingController(text: s.homepage);
+              final res = await showDialog<String>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Homepage'),
+                  content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    TextField(controller: ctl, autofocus: true, keyboardType: TextInputType.url, decoration: const InputDecoration(hintText: 'https://example.com')),
+                    const SizedBox(height: 8),
+                    const Text('Opened when the app starts and when you tap Home. Leave empty for the GhostLeaf Home screen.', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                  ]),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                    TextButton(onPressed: () => Navigator.pop(ctx, ''), child: const Text('Use default')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('Save')),
+                  ],
+                ),
+              );
+              ctl.dispose();
+              if (res == null) return;
+              if (res.trim().isEmpty) {
+                await s.setHomepage('');
+              } else {
+                final url = SecurityShield.normalizeUserInput(res, engine: s.searchEngine, searxBase: s.searxBase);
+                if (url.startsWith('https://') && Uri.tryParse(url)?.host.isNotEmpty == true && !res.trim().contains(' ')) {
+                  await s.setHomepage(url);
+                } else if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter a web address such as example.com')));
+                }
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+          ListTile(
+            title: const Text('Make GhostLeaf your default browser'),
+            subtitle: const Text('Links from other apps will open here.'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () async {
+              final r = await NativeBridge.defaultBrowser();
+              if (!context.mounted) return;
+              final msg = r == 'already' ? 'GhostLeaf is already your default browser' : r == 'failed' ? 'Could not open the default browser settings' : null;
+              if (msg != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+            },
+          ),
           _header('Home screen'),
           SwitchListTile(title: const Text('Show Library on Home'), subtitle: const Text('Shows Bookmarks, Downloads and History shortcuts.'), value: s.showLibrary, onChanged: s.setShowLibrary),
           SwitchListTile(title: const Text('Show Recently Visited on Home'), subtitle: const Text('Shows recent browsing history on the start page.'), value: s.showRecentlyVisited, onChanged: s.setShowRecentlyVisited),
@@ -11575,6 +12208,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: 'Applies to text in supported webpage content.'),
           _dropdown<int>('Webpage text colour', s.webTextColor, const {0: 'Website default', 1: 'White', 2: 'Black', 3: 'Yellow', 4: 'Light blue'}, s.setWebTextColor),
           _dropdown<int>('Webpage background', s.webBackgroundColor, const {0: 'Website default', 1: 'Black', 2: 'White', 3: 'Dark grey', 4: 'Cream'}, s.setWebBackgroundColor),
+          SwitchListTile(title: const Text('Dark mode for webpages'), subtitle: const Text('Darkens websites that have no dark theme. Photos and videos keep their colours. Applies when a page loads.'), value: s.webForceDark, onChanged: s.setWebForceDark),
           SwitchListTile(title: const Text('High contrast webpages'), subtitle: const Text('Improves text contrast and link visibility.'), value: s.webHighContrast, onChanged: s.setWebHighContrast),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -11970,6 +12604,54 @@ class BookmarksScreen extends StatefulWidget {
 class _BookmarksScreenState extends State<BookmarksScreen> {
   List<Map<Object?, Object?>>? _rows;
   String? _error;
+  void _say(String m) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+  }
+  String _esc(String v) => v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+  String _unesc(String v) => v.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&amp;', '&');
+  Future<void> _exportBookmarks() async {
+    final rows = _rows ?? const <Map<Object?, Object?>>[];
+    if (rows.isEmpty) return _say('There are no bookmarks to export');
+    final b = StringBuffer()
+      ..writeln('<!DOCTYPE NETSCAPE-Bookmark-file-1>')
+      ..writeln('<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">')
+      ..writeln('<TITLE>Bookmarks</TITLE>')
+      ..writeln('<H1>Bookmarks</H1>')
+      ..writeln('<DL><p>');
+    for (final r in rows) {
+      final url = (r['url'] ?? '').toString();
+      final title = (r['title'] ?? '').toString();
+      final secs = (((r['created'] as num?) ?? 0).toInt() ~/ 1000);
+      b.writeln('    <DT><A HREF="${_esc(url)}" ADD_DATE="$secs">${_esc(title.isEmpty ? url : title)}</A>');
+    }
+    b.writeln('</DL><p>');
+    final ok = await NativeBridge.saveTextFile('ghostleaf-bookmarks.html', 'text/html', b.toString());
+    _say(ok ? 'Bookmarks exported' : 'Export cancelled');
+  }
+  Future<void> _importBookmarks() async {
+    final text = await NativeBridge.pickTextFile();
+    if (text.isEmpty) return _say('No bookmarks were imported');
+    final existing = <String>{for (final r in _rows ?? const <Map<Object?, Object?>>[]) (r['url'] ?? '').toString()};
+    final re = RegExp(r'<A\s[^>]*?HREF="([^"]+)"[^>]*>(.*?)</A>', caseSensitive: false, dotAll: true);
+    var added = 0;
+    for (final m in re.allMatches(text)) {
+      if (added >= 2000) break;
+      final url = _unesc(m.group(1) ?? '').trim();
+      final u = Uri.tryParse(url);
+      if (u == null || !(u.scheme == 'https' || u.scheme == 'http') || u.host.isEmpty || existing.contains(url)) continue;
+      final title = _unesc((m.group(2) ?? '').replaceAll(RegExp(r'<[^>]*>'), '')).trim();
+      try {
+        await GeckoApi.addBookmark(widget.identityId, url, title);
+        existing.add(url);
+        added++;
+      } catch (e) {
+        _say(e.toString());
+        break;
+      }
+    }
+    await _load();
+    _say(added == 0 ? 'No new bookmarks were found in that file' : 'Imported $added bookmarks');
+  }
   @override
   void initState() {
     super.initState();
@@ -11987,7 +12669,15 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
   Widget build(BuildContext context) {
     final rows = _rows;
     return Scaffold(
-      appBar: AppBar(backgroundColor: kBar, title: Text(widget.title)),
+      appBar: AppBar(backgroundColor: kBar, title: Text(widget.title), actions: [
+        PopupMenuButton<String>(
+          onSelected: (v) => unawaited(v == 'export' ? _exportBookmarks() : _importBookmarks()),
+          itemBuilder: (_) => const [
+            PopupMenuItem<String>(value: 'import', child: Text('Import from HTML file')),
+            PopupMenuItem<String>(value: 'export', child: Text('Export to HTML file')),
+          ],
+        ),
+      ]),
       body: _error != null
           ? Center(child: Text(_error!))
           : rows == null
