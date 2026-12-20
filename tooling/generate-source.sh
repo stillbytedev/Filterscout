@@ -3981,6 +3981,7 @@ mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/MainActi
 cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/MainActivity.kt <<'GHOSTLEAF_EOF'
 package com.ghostleaf.ghostleaf
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
