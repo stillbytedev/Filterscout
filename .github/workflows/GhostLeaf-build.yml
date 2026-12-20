@@ -103,7 +103,7 @@ jobs:
             exit 1
           }
           bash tooling/generate-source.sh
-          for f in lib/security/security_shield.dart lib/main.dart android/app/src/main/assets/ghostleaf/background.js tooling/compile_filters.py tooling/ghostleaf-filters.txt tooling/ghostleaf-adult.txt; do
+          for f in lib/security/security_shield.dart lib/main.dart android/app/src/main/assets/ghostleaf/background.js android/app/src/main/assets/ghostleaf/update_config.js tooling/verify_rules.js tooling/compile_filters.py tooling/ghostleaf-filters.txt tooling/ghostleaf-adult.txt; do
             test -s "$f" || { echo "::error::Generation did not produce $f"; exit 1; }
           done
       - name: Generate bundled tracker rules from GhostLeaf's own policy
@@ -164,12 +164,34 @@ jobs:
           )
           print('Validated GhostLeaf categories: ' + ', '.join(f'{key}={len(value)}' for key, value in categories.items()))
           PYRULES
+      - name: Write rule-update settings
+        env:
+          RULES_PUBLIC_KEY: ${{ vars.RULES_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYUPD'
+          import base64, json, os
+          key = os.environ.get('RULES_PUBLIC_KEY', '').strip()
+          repo = os.environ['GITHUB_REPOSITORY']
+          url = ''
+          if key:
+              raw = base64.b64decode(key, validate=True)
+              if len(raw) != 32:
+                  raise SystemExit('RULES_PUBLIC_KEY must be a base64 Ed25519 public key (32 bytes), got %d bytes' % len(raw))
+              url = 'https://raw.githubusercontent.com/%s/rules-data' % repo
+          else:
+              print('::notice::RULES_PUBLIC_KEY is not set, so this build will not check for rule updates')
+          open('android/app/src/main/assets/ghostleaf/update_config.js', 'w', encoding='utf-8').write(
+              'var GHOSTLEAF_UPDATE = ' + json.dumps({'url': url, 'key': key, 'auto': True}) + ';\n')
+          print('Update settings written:', 'enabled' if url else 'disabled')
+          PYUPD
       - name: Compile GhostLeaf filter rules
         run: |
           set -euo pipefail
           out=android/app/src/main/assets/ghostleaf/filters_data.js
           python3 tooling/compile_filters.py --own tooling/ghostleaf-filters.txt --adult tooling/ghostleaf-adult.txt --out "$out" --min-rules 50
           ls -l "$out"
+          node tooling/verify_rules.js --rules "$out"
       - name: Test filter-list compiler and engine
         run: |
           set -euo pipefail
@@ -474,6 +496,360 @@ jobs:
             assert.ok(stored.forgotten.includes('tracker-fixture.net'), 'forgotten rules are persisted');
             assert.ok(!JSON.stringify(stored).includes('news-a.example'), 'visited sites must never be stored');
             console.log('Passed tracker-learning, Probe and Rules tests.');
+          })().catch((e) => { console.error(e); process.exit(1); });
+          NODE
+      - name: Test YouTube player-data rewrite
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          let requestHandler = null, messageHandler = null;
+          const filters = [];
+          const browser = {
+            runtime: { onMessage: { addListener(h) { messageHandler = h; } } },
+            tabs: { onRemoved: { addListener() {} } },
+            webRequest: {
+              onBeforeRequest: { addListener(h) { requestHandler = h; } },
+              filterResponseData(id) {
+                const f = { id, written: [], closed: false, write(d) { this.written.push(Buffer.from(d)); }, close() { this.closed = true; }, disconnect() {} };
+                filters.push(f);
+                return f;
+              }
+            }
+          };
+          const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + fs.readFileSync(dir + 'filters_data.js', 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise, Date, Error, JSON, Boolean, TextDecoder, TextEncoder });
+          const run = (tab, url, type, requestId) => requestHandler({ url, tabId: tab, type, requestId });
+          const body = JSON.stringify({ videoDetails: { title: 'adPlacements are fine in a title' }, adPlacements: [{ x: 1 }], playerAds: [{ y: 2 }], adSlots: [], streamingData: { formats: [1] } });
+          const feed = (f, text, split) => {
+            const buf = Buffer.from(text);
+            const cut = split || buf.length;
+            f.ondata({ data: new Uint8Array(buf.subarray(0, cut)) });
+            if (cut < buf.length) f.ondata({ data: new Uint8Array(buf.subarray(cut)) });
+            f.onstop();
+            return Buffer.concat(f.written).toString();
+          };
+          let r = run(1, 'https://www.youtube.com/youtubei/v1/player?key=x', 'xmlhttprequest', 'r1');
+          assert.notEqual(r.cancel, true, 'player request itself is never cancelled');
+          assert.equal(filters.length, 1, 'player data is filtered');
+          let out = feed(filters[0], body, 57);
+          const parsed = JSON.parse(out);
+          assert.ok(!('adPlacements' in parsed) && !('playerAds' in parsed) && !('adSlots' in parsed), 'ad keys are gone');
+          assert.ok(parsed.gl_adPlacements && parsed.gl_playerAds, 'ad keys are renamed so the player ignores them');
+          assert.equal(parsed.streamingData.formats[0], 1, 'streaming data is untouched');
+          assert.equal(parsed.videoDetails.title, 'adPlacements are fine in a title', 'text values are untouched');
+          assert.ok(filters[0].closed, 'filter is closed');
+          run(1, 'https://www.youtube.com/watch?v=abc', 'main_frame', 'r2');
+          assert.equal(filters.length, 2, 'watch page HTML is filtered');
+          out = feed(filters[1], '<script>var ytInitialPlayerResponse = {"adPlacements":[1],"ok":true};</script>');
+          assert.ok(out.includes('"gl_adPlacements":[1]') && out.includes('"ok":true'), 'inline player data is rewritten');
+          run(1, 'https://m.youtube.com/youtubei/v1/next', 'xmlhttprequest', 'r3');
+          assert.equal(filters.length, 3, 'mobile site next-video data is filtered');
+          run(1, 'https://www.youtube.com/s/player/abc/base.js', 'script', 'r4');
+          run(1, 'https://www.youtube.com/', 'main_frame', 'r5');
+          run(1, 'https://example.com/watch', 'main_frame', 'r6');
+          run(1, 'https://www.youtube.com/youtubei/v1/search', 'xmlhttprequest', 'r7');
+          assert.equal(filters.length, 3, 'other YouTube files and other sites are not touched');
+          messageHandler({ cmd: 'ghostleaf-tab-config', config: { categories: { advertising: false } } }, { tab: { id: 2 } });
+          run(2, 'https://www.youtube.com/youtubei/v1/player', 'xmlhttprequest', 'r8');
+          assert.equal(filters.length, 3, 'switching the advertising category off disables the rewrite');
+          messageHandler({ cmd: 'ghostleaf-tab-config', config: { allow: ['youtube.com'] } }, { tab: { id: 3 } });
+          run(3, 'https://www.youtube.com/youtubei/v1/player', 'xmlhttprequest', 'r9');
+          assert.equal(filters.length, 3, 'an allow exception disables the rewrite');
+          run(1, 'https://www.youtube.com/youtubei/v1/player', 'xmlhttprequest', 'r10');
+          const big = Buffer.alloc(7 * 1024 * 1024, 97);
+          filters[3].ondata({ data: new Uint8Array(big) });
+          filters[3].onstop();
+          assert.equal(Buffer.concat(filters[3].written).length, big.length, 'oversized responses pass through unchanged');
+          console.log('Passed YouTube player-data rewrite tests.');
+          NODE
+      - name: Test tracking-parameter removal
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          let requestHandler = null, messageHandler = null;
+          const browser = {
+            runtime: { onMessage: { addListener(h) { messageHandler = h; } } },
+            tabs: { onRemoved: { addListener() {} } },
+            webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+          };
+          const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + fs.readFileSync(dir + 'filters_data.js', 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise, Date, Error, JSON, Boolean, TextDecoder, TextEncoder, decodeURIComponent });
+          const go = (url, type, extra) => requestHandler(Object.assign({ url, tabId: 1, type: type || 'main_frame', method: 'GET' }, extra || {}));
+          const clean = (url) => { const r = go(url); return r && r.redirectUrl ? r.redirectUrl : null; };
+          assert.equal(clean('https://example.com/page?utm_source=a&id=5&fbclid=x#top'), 'https://example.com/page?id=5#top', 'tracking parameters are removed, others and the fragment stay');
+          assert.equal(clean('https://example.com/p?gclid=1'), 'https://example.com/p', 'a query with only tracking parameters disappears');
+          assert.equal(clean('https://example.com/p?q=a%20b+c'), null, 'addresses without tracking parameters are left alone');
+          assert.equal(clean('https://example.com/p?q=a%20b+c&utm_medium=x'), 'https://example.com/p?q=a%20b+c', 'other parameters keep their exact encoding');
+          assert.equal(clean('https://example.com/p?UTM_Source=1&a=1'), 'https://example.com/p?a=1', 'matching ignores letter case');
+          assert.equal(clean('https://example.com/p?%75tm_source=1&a=1'), 'https://example.com/p?a=1', 'encoded parameter names are matched too');
+          assert.equal(clean('https://example.com/p?utmx=1&a=1'), null, 'only utm_ parameters count, not look-alikes');
+          assert.equal(clean('https://www.sbi.co.in/p?utm_source=a'), null, 'banking sites are never changed');
+          assert.equal(clean('https://www.gst.gov.in/p?gclid=a'), null, 'government sites are never changed');
+          assert.equal(go('https://example.com/a.js?utm_source=a', 'script').redirectUrl, undefined, 'only page loads are cleaned, not scripts');
+          assert.equal(go('https://example.com/p?utm_source=a', 'main_frame', { method: 'POST' }).redirectUrl, undefined, 'form posts are never changed');
+          assert.equal(clean('https://example.com/p?id=5'), null, 'a cleaned address is not redirected again');
+          messageHandler({ cmd: 'ghostleaf-tab-config', config: { categories: { attribution: false } } }, { tab: { id: 2 } });
+          assert.equal(requestHandler({ url: 'https://example.com/p?utm_source=a', tabId: 2, type: 'main_frame', method: 'GET' }).redirectUrl, undefined, 'switching the attribution category off keeps links as they are');
+          messageHandler({ cmd: 'ghostleaf-tab-config', config: { allow: ['example.com'] } }, { tab: { id: 3 } });
+          assert.equal(requestHandler({ url: 'https://example.com/p?utm_source=a', tabId: 3, type: 'main_frame', method: 'GET' }).redirectUrl, undefined, 'an allow exception keeps links as they are');
+          console.log('Passed tracking-parameter removal tests.');
+          NODE
+      - name: Test stand-in scripts and behaviour detection
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          const run = (file, globals) => {
+            const sandbox = Object.assign({ setTimeout, clearTimeout }, globals || {});
+            sandbox.window = sandbox;
+            vm.runInNewContext(fs.readFileSync(dir + file, 'utf8'), sandbox);
+            return sandbox;
+          };
+          const tick = () => new Promise((r) => setTimeout(r, 20));
+          (async () => {
+            // googletag stand-in
+            let ran = 0;
+            let w = run('resources/googletag.js', { googletag: { cmd: [function () { ran += 1; }] } });
+            assert.equal(ran, 1, 'commands queued before the script loaded still run');
+            w.googletag.cmd.push(function () { ran += 1; });
+            assert.equal(ran, 2, 'commands pushed later run at once');
+            assert.equal(w.googletag.apiReady, true, 'googletag reports ready');
+            const slot = w.googletag.defineSlot('/1/x', [300, 250], 'div-gpt-ad-1').addService(w.googletag.pubads()).setTargeting('a', 'b');
+            assert.ok(slot, 'slot calls chain without errors');
+            w.googletag.pubads().enableSingleRequest().collapseEmptyDivs();
+            w.googletag.enableServices();
+            w.googletag.display('div-gpt-ad-1');
+            assert.equal(w.googletag.pubads().getSlots().length, 0, 'no slots are ever created');
+            assert.equal(w.googletag.sizeMapping().addSize([0, 0], [1, 1]).build().length, 0, 'size mapping builder works');
+            // adsbygoogle stand-in
+            w = run('resources/adsbygoogle.js');
+            (w.adsbygoogle = w.adsbygoogle || []).push({});
+            assert.equal(w.adsbygoogle.loaded, true, 'adsbygoogle looks loaded');
+            // analytics stand-in
+            let hit = 0, fn = 0;
+            w = run('resources/analytics.js', { _gaq: [function () { fn += 1; }] });
+            w.ga('create', 'UA-1', 'auto');
+            w.ga('send', 'pageview', { hitCallback: function () { hit += 1; } });
+            w.ga(function (t) { assert.ok(t, 'tracker passed to ready callback'); fn += 1; });
+            assert.equal(w.ga.getAll().length, 1, 'ga.getAll returns one tracker');
+            w._gaq.push(['_trackPageview'], function () { fn += 1; });
+            await tick();
+            assert.equal(hit, 1, 'hitCallback is still called');
+            assert.equal(fn, 3, 'queued and later function callbacks run');
+            // tag manager stand-in
+            let ev = 0;
+            w = run('resources/gtm.js', { dataLayer: [{ event: 'x', eventCallback: function () { ev += 1; } }] });
+            w.dataLayer.push({ event: 'y', eventCallback: function () { ev += 1; } });
+            w.gtag('event', 'z');
+            await tick();
+            assert.equal(ev, 2, 'dataLayer event callbacks are called');
+            // IMA stand-in
+            w = run('resources/ima3.js');
+            let failed = 0;
+            const loader = new w.google.ima.AdsLoader(new w.google.ima.AdDisplayContainer({}, {}));
+            loader.addEventListener(w.google.ima.AdErrorEvent.Type.AD_ERROR, function (e) { failed += 1; assert.equal(e.getError().getErrorCode(), 1005); }, false);
+            loader.requestAds(new w.google.ima.AdsRequest());
+            await tick();
+            assert.equal(failed, 1, 'the player is told ads are unavailable and plays the video');
+            w = run('resources/bait.js');
+            assert.equal(w.canRunAds, true, 'bait variable is set');
+
+            // redirect to stand-ins from the background page
+            let requestHandler = null, messageHandler = null;
+            const browser = {
+              runtime: { onMessage: { addListener(h) { messageHandler = h; } }, getURL: (p) => 'moz-extension://test/' + p },
+              tabs: { onRemoved: { addListener() {} } },
+              webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+            };
+            const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + fs.readFileSync(dir + 'filters_data.js', 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+            vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise, Date, Error, JSON, Boolean, TextDecoder, TextEncoder, decodeURIComponent });
+            const ask = (url, type, tab) => requestHandler({ url, tabId: tab || 1, type, method: 'GET', originUrl: 'https://news.example.in/' });
+            const expectRedirect = (url, file) => assert.equal(ask(url, 'script').redirectUrl, 'moz-extension://test/resources/' + file, url + ' gets the ' + file + ' stand-in');
+            expectRedirect('https://securepubads.g.doubleclick.net/tag/js/gpt.js', 'googletag.js');
+            expectRedirect('https://www.googletagservices.com/tag/js/gpt.js', 'googletag.js');
+            expectRedirect('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1', 'adsbygoogle.js');
+            expectRedirect('https://www.google-analytics.com/analytics.js', 'analytics.js');
+            expectRedirect('https://www.googletagmanager.com/gtm.js?id=GTM-ABC', 'gtm.js');
+            expectRedirect('https://imasdk.googleapis.com/js/sdkloader/ima3.js', 'ima3.js');
+            expectRedirect('https://news.example.in/static/adsbygoogle.js', 'adsbygoogle.js');
+            assert.equal(ask('https://securepubads.g.doubleclick.net/tag/js/gpt.js', 'image').cancel, true, 'other request types are still cancelled');
+            assert.equal(ask('https://securepubads.g.doubleclick.net/gampad/ads?x=1', 'xmlhttprequest').cancel, true, 'ad requests are still cancelled');
+            assert.equal(ask('https://www.google-analytics.com/collect?v=1', 'xmlhttprequest').cancel, true, 'analytics pings are still cancelled');
+            assert.equal(ask('https://example.com/app.js', 'script').cancel, undefined, 'ordinary scripts are untouched');
+            messageHandler({ cmd: 'ghostleaf-tab-config', config: { categories: { advertising: false, analytics: false } } }, { tab: { id: 2 } });
+            const off = ask('https://www.googletagmanager.com/gtm.js?id=GTM-ABC', 'script', 2);
+            assert.ok(!off.cancel && !off.redirectUrl, 'with the category off the real script loads');
+            const cosmetic = await messageHandler({ cmd: 'ghostleaf-cosmetic' }, { tab: { id: 1 }, url: 'https://www.sbi.co.in/login' });
+            assert.equal(cosmetic.protected, true, 'banking sites are reported as protected');
+            const normal = await messageHandler({ cmd: 'ghostleaf-cosmetic' }, { tab: { id: 1 }, url: 'https://news.example.in/' });
+            assert.equal(normal.protected, false, 'ordinary sites are not protected');
+
+            // behaviour judgement
+            const sandbox = { setTimeout, clearTimeout, URL, location: { hostname: 'news.example.in', href: 'https://news.example.in/' } };
+            vm.runInNewContext(fs.readFileSync(dir + 'behavior.js', 'utf8') + '\nthis.B = ghostleafBehavior;', sandbox);
+            const B = sandbox.B;
+            const base = { tag: 'div', width: 100, height: 100, srcHost: '', thirdParty: false, idClass: '', markers: false, hasFrame: false, hasVideo: false, hasForm: false, textLen: 0, text: '', position: 'static', zIndex: 0, opacity: 1, transparentBg: false, coverW: 0.1, coverH: 0.1 };
+            const f = (o) => Object.assign({}, base, o);
+            assert.ok(B.judge(f({ tag: 'iframe', width: 300, height: 250, srcHost: 'ads.example-network.com', thirdParty: true })), 'ad-sized third-party frame');
+            assert.ok(B.judge(f({ tag: 'iframe', width: 728, height: 91, srcHost: 'x.adnet.io', thirdParty: true })), 'size match tolerates a pixel or two');
+            assert.equal(B.judge(f({ tag: 'iframe', width: 300, height: 250, srcHost: 'www.youtube.com', thirdParty: true })), '', 'YouTube embeds are never touched');
+            assert.equal(B.judge(f({ tag: 'iframe', width: 300, height: 250, srcHost: 'js.stripe.com', thirdParty: true })), '', 'payment frames are never touched');
+            assert.equal(B.judge(f({ tag: 'iframe', width: 300, height: 250, srcHost: 'news.example.in', thirdParty: false })), '', 'same-site frames are not ads by size alone');
+            assert.equal(B.judge(f({ tag: 'iframe', width: 640, height: 360, srcHost: 'player.example-cdn.com', thirdParty: true })), '', 'video-sized frames are left alone');
+            assert.ok(B.judge(f({ idClass: 'sidebar ad-slot top', hasFrame: true })), 'ad container around a frame');
+            assert.ok(B.judge(f({ idClass: 'advert', width: 300, height: 250 })), 'ad container with an ad size');
+            assert.equal(B.judge(f({ idClass: 'ad-info', textLen: 400, hasFrame: true })), '', 'containers with lots of text stay');
+            assert.equal(B.judge(f({ idClass: 'add-to-cart download header', hasFrame: true })), '', 'words that merely contain "ad" are not markers');
+            assert.equal(B.judge(f({ idClass: 'chat-gpt widget', hasFrame: true })), '', 'chat widgets are not ads');
+            assert.equal(B.judge(f({ idClass: 'ad-box', hasFrame: true, hasForm: true })), '', 'anything with a form is left alone');
+            assert.equal(B.judge(f({ idClass: 'ad-box', hasFrame: true, hasVideo: true })), '', 'anything with a video is left alone');
+            assert.ok(B.judge(f({ markers: true })), 'ad data attributes');
+            assert.ok(B.judge(f({ tag: 'a', thirdParty: true, srcHost: 'click.adnet.io', position: 'fixed', zIndex: 99999, opacity: 0, coverW: 1, coverH: 1 })), 'invisible full-page link');
+            assert.equal(B.judge(f({ tag: 'a', thirdParty: true, srcHost: 'click.adnet.io', position: 'fixed', zIndex: 99999, opacity: 1, coverW: 1, coverH: 1, textLen: 20 })), '', 'visible links with text stay');
+            assert.equal(B.judge(f({ tag: 'div', position: 'fixed', zIndex: 99999, opacity: 0, coverW: 1, coverH: 1 })), '', 'page-owned overlays such as modal backdrops stay');
+            assert.ok(B.isWall(f({ position: 'fixed', zIndex: 9999, coverW: 1, coverH: 1, textLen: 120, text: 'Please disable your ad blocker to continue reading' })), 'ad-blocker wall');
+            assert.equal(B.isWall(f({ position: 'fixed', zIndex: 9999, coverW: 1, coverH: 1, textLen: 120, text: 'Sign in to continue reading this article' })), false, 'other overlays are not walls');
+            assert.equal(B.isWall(f({ position: 'static', zIndex: 0, coverW: 1, coverH: 1, textLen: 120, text: 'How to disable your ad blocker in Chrome' })), false, 'articles about ad blockers are not walls');
+            assert.ok(B.sameSite('static.news.example.in', 'news.example.in') && B.sameSite('a.bbc.co.uk', 'www.bbc.co.uk') && !B.sameSite('ads.other.com', 'news.example.in'), 'same-site check');
+            console.log('Passed stand-in script and behaviour tests.');
+          })().catch((e) => { console.error(e); process.exit(1); });
+          NODE
+      - name: Test signed rule updates
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const nodeCrypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
+          const assert = require('node:assert/strict');
+          const dir = 'android/app/src/main/assets/ghostleaf/';
+          const tmp = process.env.RUNNER_TEMP + '/upd';
+          fs.mkdirSync(tmp, { recursive: true });
+          const compile = (name, adsRules, privRules, stamp) => {
+            fs.writeFileSync(tmp + '/' + name + '-ads.txt', adsRules);
+            fs.writeFileSync(tmp + '/' + name + '-priv.txt', privRules);
+            execFileSync('python3', ['tooling/compile_filters.py', '--ads', tmp + '/' + name + '-ads.txt', '--priv', tmp + '/' + name + '-priv.txt', '--out', tmp + '/' + name + '.json', '--stamp', stamp]);
+            return fs.readFileSync(tmp + '/' + name + '.json');
+          };
+          const pair = nodeCrypto.generateKeyPairSync('ed25519');
+          const rawKey = (k) => Buffer.from(k.publicKey.export({ format: 'der', type: 'spki' })).subarray(-32);
+          const keyB64 = rawKey(pair).toString('base64');
+          const other = nodeCrypto.generateKeyPairSync('ed25519');
+          const sign = (bytes, kp) => nodeCrypto.sign(null, bytes, kp.privateKey).toString('base64');
+          const v1 = compile('v1', '||newad-fixture.com^$third-party\n||oldad-fixture.com^$third-party\n', '||newtrack-fixture.com^$third-party\n', '20990101000000');
+          const v2 = compile('v2', '||newad-fixture.com^$third-party\n', '||newtrack-fixture.com^$third-party\n', '20990201000000');
+          const old = compile('old', '||stalead-fixture.com^$third-party\n', '||x-fixture.com^$third-party\n', '20000101000000');
+          const files = new Map();
+          let fetchLog = [];
+          const base = 'https://updates.example/rules';
+          const serve = (bundle, sig, stamp) => {
+            files.clear();
+            files.set(base + '/rules-meta.json', Buffer.from(JSON.stringify({ stamp })));
+            files.set(base + '/rules.json', bundle);
+            files.set(base + '/rules.json.sig', Buffer.from(sig));
+          };
+          const fetchMock = async (url) => {
+            fetchLog.push(url);
+            if (!files.has(url)) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+            const b = files.get(url);
+            return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
+          };
+          function boot(initialStore) {
+            let requestHandler = null, messageHandler = null;
+            const store = Object.assign({}, initialStore || {});
+            const browser = {
+              runtime: { onMessage: { addListener(h) { messageHandler = h; } } },
+              tabs: { onRemoved: { addListener() {} } },
+              storage: { local: { get() { return Promise.resolve(Object.assign({}, store)); }, set(o) { Object.assign(store, o); return Promise.resolve(); } } },
+              webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+            };
+            const source = fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') + '\n' + fs.readFileSync(dir + 'filters_data.js', 'utf8') + '\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+            vm.runInNewContext(source, {
+              browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise, Date, Error, JSON, Boolean, TextDecoder, TextEncoder,
+              Uint8Array, ArrayBuffer, atob: (s) => Buffer.from(s, 'base64').toString('binary'), fetch: fetchMock, crypto: nodeCrypto.webcrypto, setTimeout, clearTimeout,
+              GHOSTLEAF_UPDATE: { url: base, key: keyB64, auto: false }
+            });
+            const blocked = (url) => requestHandler({ url, tabId: 1, type: 'script', originUrl: 'https://example.com/' }).cancel === true;
+            const status = async () => messageHandler({ cmd: 'ghostleaf-rules' }, { tab: { id: 1 } });
+            const update = async () => messageHandler({ cmd: 'ghostleaf-rules-update' }, { tab: { id: 1 } });
+            return { blocked, status, update, store };
+          }
+          (async () => {
+            let app = boot();
+            let st = await app.status();
+            assert.equal(st.updatesEnabled, true, 'updates are enabled when url and key are set');
+            assert.equal(st.source, 'bundled', 'starts on bundled rules');
+            assert.equal(app.blocked('https://newad-fixture.com/a.js'), false, 'fixture ad is not blocked before the update');
+
+            serve(v1, sign(v1, pair), '20990101000000');
+            st = await app.update();
+            assert.equal(st.update, 'updated', 'valid signed bundle is applied: ' + JSON.stringify(st));
+            assert.equal(st.version, '20990101000000', 'version is the bundle stamp');
+            assert.equal(st.source, 'updated', 'source is updated');
+            assert.equal(app.blocked('https://newad-fixture.com/a.js'), true, 'updated rule blocks ads');
+            assert.equal(app.blocked('https://oldad-fixture.com/a.js'), true, 'second updated rule blocks ads');
+            assert.equal(app.blocked('https://newtrack-fixture.com/a.js'), true, 'updated analytics rule blocks trackers');
+            assert.ok(app.store.rules && app.store.rulesSig, 'verified bundle is stored for the next start');
+
+            fetchLog = [];
+            st = await app.update();
+            assert.equal(st.update, 'current', 'same version means nothing to do');
+            assert.ok(!fetchLog.some((u) => u.endsWith('rules.json')), 'no bundle download when already current');
+
+            const tampered = Buffer.from(v2);
+            tampered[tampered.length - 5] ^= 1;
+            serve(tampered, sign(v2, pair), '20990201000000');
+            st = await app.update();
+            assert.equal(st.update, 'rejected', 'tampered bundle is rejected');
+            assert.equal(st.version, '20990101000000', 'rules unchanged after a rejected bundle');
+            assert.equal(app.blocked('https://oldad-fixture.com/a.js'), true, 'old rules still active after rejection');
+
+            serve(v2, sign(v2, other), '20990201000000');
+            st = await app.update();
+            assert.equal(st.update, 'rejected', 'bundle signed with another key is rejected');
+
+            serve(old, sign(old, pair), '20990301000000');
+            st = await app.update();
+            assert.equal(st.update, 'rejected', 'older bundle is rejected even if the meta file claims it is new');
+            assert.equal(st.version, '20990101000000', 'version did not go backwards');
+            assert.equal(app.blocked('https://stalead-fixture.com/a.js'), false, 'downgraded rules are not applied');
+
+            files.clear();
+            st = await app.update();
+            assert.equal(st.update, 'failed', 'unreachable server is reported as failed');
+            assert.equal(app.blocked('https://newad-fixture.com/a.js'), true, 'rules keep working when the update check fails');
+
+            serve(v2, sign(v2, pair), '20990201000000');
+            st = await app.update();
+            assert.equal(st.update, 'updated', 'newer valid bundle is applied');
+            assert.equal(app.blocked('https://oldad-fixture.com/a.js'), false, 'the new bundle replaces the old rules instead of adding to them');
+            assert.equal(app.blocked('https://newad-fixture.com/a.js'), true, 'rules kept in the new bundle still block');
+
+            const saved = Object.assign({}, app.store);
+            const restarted = boot(saved);
+            await new Promise((r) => setTimeout(r, 100));
+            st = await restarted.status();
+            assert.equal(st.version, '20990201000000', 'stored verified rules are loaded at start');
+            assert.equal(restarted.blocked('https://newad-fixture.com/a.js'), true, 'stored rules block after restart');
+
+            const forged = boot({ rules: saved.rules.replace('newad-fixture', 'evil-fixture'), rulesSig: saved.rulesSig });
+            await new Promise((r) => setTimeout(r, 100));
+            st = await forged.status();
+            assert.equal(st.source, 'bundled', 'modified stored rules are not trusted');
+            assert.equal(forged.blocked('https://evil-fixture.com/a.js'), false, 'forged stored rules do nothing');
+            console.log('Passed signed rule-update tests.');
           })().catch((e) => { console.error(e); process.exit(1); });
           NODE
       - run: flutter pub get
