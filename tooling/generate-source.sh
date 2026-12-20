@@ -255,6 +255,24 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
   }
   try {
     port = browser.runtime.connectNative('ghostleaf');
+    // Tells the app whether a touch starts inside an inner scroller (YouTube description, chat boxes, modals)
+    // so that pulling down there scrolls that box instead of refreshing the whole page.
+    window.addEventListener('touchstart', function (ev) {
+      var inner = false;
+      try {
+        var el = ev.target;
+        var guard = 0;
+        while (el && el.nodeType === 1 && guard++ < 40) {
+          if (el === document.documentElement || el === document.body) { break; }
+          var cs = getComputedStyle(el);
+          var oy = cs.overflowY;
+          var scrollable = (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1;
+          if (scrollable && (el.scrollTop > 0 || cs.overscrollBehaviorY === 'contain' || cs.overscrollBehaviorY === 'none')) { inner = true; break; }
+          el = el.parentElement;
+        }
+      } catch (e) { inner = false; }
+      try { port.postMessage({ cmd: 'inner', v: inner }); } catch (e) { /* port closed */ }
+    }, { capture: true, passive: true });
     port.onMessage.addListener(function (m) {
       if (!m || typeof m !== 'object') { return; }
       if (m.cmd === 'cfg') {
@@ -275,6 +293,16 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
             port.postMessage(base);
           }, function () { port.postMessage(base); });
         } catch (e) { port.postMessage(base); }
+        return;
+      }
+      else if (m.cmd === 'ytFormats') {
+        try {
+          browser.runtime.sendMessage({ cmd: 'ghostleaf-yt-formats', videoId: m.videoId }).then(function (r) {
+            var out = r && typeof r === 'object' ? r : { error: 'No answer' };
+            out.rid = m.rid;
+            port.postMessage(out);
+          }, function () { port.postMessage({ rid: m.rid, error: 'The downloader could not be reached' }); });
+        } catch (e) { port.postMessage({ rid: m.rid, error: 'The downloader could not be reached' }); }
         return;
       }
       else if (m.cmd === 'probe' || m.cmd === 'rules' || m.cmd === 'rulesRemove' || m.cmd === 'rulesUpdate') {
@@ -1510,6 +1538,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return Promise.resolve({ ok: true });
   }
   if (message.cmd === 'ghostleaf-stats') return Promise.resolve(statsFor(sender.tab.id));
+  if (message.cmd === 'ghostleaf-yt-formats') return ytFormats(message.videoId);
   if (message.cmd === 'ghostleaf-probe') return Promise.resolve(probeReport(sender.tab.id));
   if (message.cmd === 'ghostleaf-rules') return Promise.resolve(rulesReport());
   if (message.cmd === 'ghostleaf-rules-update') return checkForUpdate().then(() => rulesReport());
@@ -1521,6 +1550,85 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   return undefined;
 });
+// ---- Video downloader: asks YouTube's own player service for plain stream links. Links that are scrambled
+// (signatureCipher), DRM protected or not on googlevideo.com are never used.
+const YT_VERSION = '1.60.19';
+const YT_UA = 'com.google.android.apps.youtube.vr.oculus/' + YT_VERSION + ' (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)';
+if (browser.webRequest && browser.webRequest.onBeforeSendHeaders) {
+  browser.webRequest.onBeforeSendHeaders.addListener((d) => {
+    const hs = d.requestHeaders || [];
+    if (!hs.some((h) => h.name.toLowerCase() === 'x-gl-yt')) { return {}; }
+    const out = hs.filter((h) => { const n = h.name.toLowerCase(); return n !== 'x-gl-yt' && n !== 'user-agent' && n !== 'origin' && n !== 'referer'; });
+    out.push({ name: 'User-Agent', value: YT_UA });
+    return { requestHeaders: out };
+  }, { urls: ['https://www.youtube.com/youtubei/v1/player*'] }, ['blocking', 'requestHeaders']);
+}
+function ytPlainUrl(f) {
+  if (!f || typeof f.url !== 'string' || f.signatureCipher || f.cipher) { return false; }
+  if (f.drmFamilies && f.drmFamilies.length) { return false; }
+  try { const u = new URL(f.url); return u.protocol === 'https:' && u.hostname.endsWith('.googlevideo.com'); } catch (e) { return false; }
+}
+function ytPickFormats(sd) {
+  const muxed = (sd.formats || []).filter((f) => ytPlainUrl(f) && /^video\/mp4/.test(f.mimeType || '') && /mp4a/.test(f.mimeType || ''));
+  const adaptive = sd.adaptiveFormats || [];
+  const videos = adaptive.filter((f) => ytPlainUrl(f) && /^video\/mp4/.test(f.mimeType || '') && /avc1/.test(f.mimeType || ''));
+  let audios = adaptive.filter((f) => ytPlainUrl(f) && /^audio\/mp4/.test(f.mimeType || '') && /mp4a/.test(f.mimeType || ''));
+  const dflt = audios.filter((f) => !f.audioTrack || f.audioTrack.audioIsDefault);
+  if (dflt.length) { audios = dflt; }
+  audios.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  const audio = audios[0] || null;
+  const size = (f) => parseInt(f && f.contentLength, 10) || 0;
+  const byHeight = {};
+  videos.forEach((f) => {
+    const h = f.height || 0;
+    if (!h) { return; }
+    const cur = byHeight[h];
+    if (!cur || (f.fps || 0) > (cur.fps || 0) || ((f.fps || 0) === (cur.fps || 0) && (f.bitrate || 0) > (cur.bitrate || 0))) { byHeight[h] = f; }
+  });
+  const out = [];
+  if (audio) {
+    Object.keys(byHeight).map(Number).forEach((h) => {
+      const v = byHeight[h];
+      if (!size(v) || !size(audio)) { return; }
+      out.push({ height: h, label: h + 'p' + ((v.fps || 0) > 30 ? ' ' + v.fps + 'fps' : ''), kind: 'mux', ext: 'mp4', vurl: v.url, aurl: audio.url, vsize: size(v), asize: size(audio), size: size(v) + size(audio) });
+    });
+  }
+  muxed.forEach((f) => {
+    const h = f.height || 0;
+    if (!h || !size(f) || out.some((o) => o.height === h)) { return; }
+    out.push({ height: h, label: h + 'p', kind: 'muxed', ext: 'mp4', vurl: f.url, aurl: '', vsize: size(f), asize: 0, size: size(f) });
+  });
+  out.sort((a, b) => b.height - a.height);
+  if (audio && size(audio)) {
+    out.push({ height: 0, label: 'Audio only (m4a)', kind: 'audio', ext: 'm4a', vurl: '', aurl: audio.url, vsize: 0, asize: size(audio), size: size(audio) });
+  }
+  return out;
+}
+async function ytFormats(videoId) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(videoId || ''))) { return { error: 'This is not a YouTube video page' }; }
+  const body = {
+    context: { client: { clientName: 'ANDROID_VR', clientVersion: YT_VERSION, deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12', androidSdkVersion: 32, hl: 'en', gl: 'IN' } },
+    videoId: videoId, contentCheckOk: true, racyCheckOk: true,
+  };
+  let j;
+  try {
+    const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST', credentials: 'omit',
+      headers: { 'Content-Type': 'application/json', 'X-YouTube-Client-Name': '28', 'X-YouTube-Client-Version': YT_VERSION, 'X-GL-YT': '1' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) { return { error: 'YouTube answered with error ' + r.status }; }
+    j = await r.json();
+  } catch (e) { return { error: 'YouTube could not be reached' }; }
+  const ps = (j && j.playabilityStatus) || {};
+  if (ps.status !== 'OK') { return { error: 'YouTube will not give this video out: ' + String(ps.reason || ps.status || 'unknown reason') }; }
+  const vd = j.videoDetails || {};
+  if (vd.isLive) { return { error: 'Live streams cannot be downloaded' }; }
+  if (!j.streamingData) { return { error: 'YouTube sent no stream list for this video' }; }
+  const formats = ytPickFormats(j.streamingData);
+  if (!formats.length) { return { error: 'YouTube did not hand out plain download links for this video. It may be protected, so it cannot be saved.' }; }
+  return { title: String(vd.title || 'video'), author: String(vd.author || ''), seconds: parseInt(vd.lengthSeconds, 10) || 0, formats: formats };
+}
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId) => { tabConfigs.delete(tabId); blockCounts.delete(tabId); probeSeen.delete(tabId); });
 }
@@ -2352,6 +2460,133 @@ class GeckoDownloads(private val ctx: Context) {
             }
         }
     }
+    private val ytAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)"
+    private fun ytHostOk(u: String): Boolean = try {
+        u.startsWith("https://") && (java.net.URI(u).host ?: "").endsWith(".googlevideo.com")
+    } catch (e: Exception) { false }
+    /** Downloads one stream in 9 MB pieces (what the YouTube apps do) and reports the bytes through [onBytes]. */
+    private fun ytFetch(url: String, dest: File, size: Long, token: String, onBytes: (Long) -> Unit) {
+        if (size <= 0L) throw java.io.IOException("The video size is unknown")
+        dest.outputStream().use { os ->
+            var pos = 0L
+            val chunk = 9L * 1024L * 1024L
+            val buf = ByteArray(64 * 1024)
+            while (pos < size) {
+                if (cancelled.contains(token)) throw java.io.IOException("canceled")
+                val end = minOf(pos + chunk, size) - 1
+                val conn = java.net.URL(url + "&range=" + pos + "-" + end).openConnection() as java.net.HttpURLConnection
+                try {
+                    conn.setRequestProperty("User-Agent", ytAgent)
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 30000
+                    val code = conn.responseCode
+                    if (code !in 200..299) throw java.io.IOException("YouTube refused the download (error " + code + ")")
+                    var got = 0L
+                    conn.inputStream.use { ins ->
+                        while (true) {
+                            if (cancelled.contains(token)) throw java.io.IOException("canceled")
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            os.write(buf, 0, n)
+                            got += n
+                            onBytes(n.toLong())
+                        }
+                    }
+                    if (got <= 0L) throw java.io.IOException("The stream ended early")
+                    pos += got
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+    }
+    private fun ytMux(video: File, audio: File, out: File) {
+        val muxer = android.media.MediaMuxer(out.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val vx = android.media.MediaExtractor()
+        val ax = android.media.MediaExtractor()
+        try {
+            vx.setDataSource(video.absolutePath)
+            ax.setDataSource(audio.absolutePath)
+            fun pick(ex: android.media.MediaExtractor, prefix: String): Int {
+                for (i in 0 until ex.trackCount) {
+                    val mime = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith(prefix)) return i
+                }
+                throw java.io.IOException("The downloaded file has no " + prefix.trimEnd('/') + " track")
+            }
+            val vt = pick(vx, "video/")
+            val at = pick(ax, "audio/")
+            vx.selectTrack(vt)
+            ax.selectTrack(at)
+            val vi = muxer.addTrack(vx.getTrackFormat(vt))
+            val ai = muxer.addTrack(ax.getTrackFormat(at))
+            muxer.start()
+            val buf = java.nio.ByteBuffer.allocate(4 * 1024 * 1024)
+            val info = android.media.MediaCodec.BufferInfo()
+            fun copy(ex: android.media.MediaExtractor, track: Int) {
+                while (true) {
+                    buf.clear()
+                    val n = ex.readSampleData(buf, 0)
+                    if (n < 0) break
+                    val key = (ex.sampleFlags and android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                    info.set(0, n, ex.sampleTime, if (key) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    muxer.writeSampleData(track, buf, info)
+                    ex.advance()
+                }
+            }
+            copy(vx, vi)
+            copy(ax, ai)
+            muxer.stop()
+        } finally {
+            try { muxer.release() } catch (e: Exception) { }
+            try { vx.release() } catch (e: Exception) { }
+            try { ax.release() } catch (e: Exception) { }
+        }
+    }
+    /** Video download. [videoUrl] and [audioUrl] are googlevideo.com links; one of them may be empty. */
+    fun startYt(identityId: String, token: String, name: String, videoUrl: String, audioUrl: String, videoSize: Long, audioSize: Long, maxBytes: Long) {
+        if (identityId.isEmpty() || (videoUrl.isEmpty() && audioUrl.isEmpty())) throw NativeError("BAD_URL", "No stream link was given")
+        if ((videoUrl.isNotEmpty() && !ytHostOk(videoUrl)) || (audioUrl.isNotEmpty() && !ytHostOk(audioUrl))) {
+            throw NativeError("BAD_URL", "That is not a YouTube stream link")
+        }
+        val total = (if (videoUrl.isNotEmpty()) videoSize else 0L) + (if (audioUrl.isNotEmpty()) audioSize else 0L)
+        Io.run {
+            val dir = File(ctx.cacheDir, "gl_dl").apply { mkdirs() }
+            val vf = File(dir, "yv_" + token)
+            val af = File(dir, "ya_" + token)
+            val out = File(dir, "s_" + token)
+            try {
+                if (maxBytes > 0 && total > maxBytes) throw java.io.IOException("This video is larger than the download size limit in Settings")
+                if (dir.usableSpace < total * 2L + 256L * 1024L * 1024L) throw java.io.IOException("Not enough free storage for this video")
+                val done = java.util.concurrent.atomic.AtomicLong(0L)
+                var last = 0L
+                val progress = { n: Long ->
+                    val d = done.addAndGet(n)
+                    val now = System.currentTimeMillis()
+                    if (now - last > 250) {
+                        last = now
+                        EventHub.emit("downloadProgress", mapOf("token" to token, "received" to d, "total" to total))
+                    }
+                }
+                if (videoUrl.isNotEmpty()) ytFetch(videoUrl, vf, videoSize, token, progress)
+                if (audioUrl.isNotEmpty()) ytFetch(audioUrl, af, audioSize, token, progress)
+                if (videoUrl.isNotEmpty() && audioUrl.isNotEmpty()) {
+                    ytMux(vf, af, out)
+                } else {
+                    val single = if (videoUrl.isNotEmpty()) vf else af
+                    if (!single.renameTo(out)) { single.copyTo(out, true) }
+                }
+                EventHub.emit("downloadDone", mapOf("token" to token, "path" to out.absolutePath, "name" to name, "size" to out.length()))
+            } catch (e: Exception) {
+                out.delete()
+                EventHub.emit("downloadFailed", mapOf("token" to token, "message" to (e.message ?: "download failed")))
+            } finally {
+                vf.delete()
+                af.delete()
+                cancelled.remove(token)
+            }
+        }
+    }
     fun cancel(token: String) {
         cancelled.add(token)
         drop(token)
@@ -2518,6 +2753,7 @@ class GeckoPlatformView(
                         downY = event.y
                         pulling = false
                         armed = false
+                        tabs.clearInnerScroll(identityId, tabId)
                         pullCandidate = !refreshing && tabs.isAtTop(identityId, tabId)
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> cancelPull() // pinch-zoom or multi-finger: never refresh
@@ -2528,14 +2764,14 @@ class GeckoPlatformView(
                             if (!pulling) {
                                 if (dy < -touchSlop || (kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > dy)) {
                                     pullCandidate = false // scrolling up or sideways
-                                } else if (dy > touchSlop * 2f && dy > kotlin.math.abs(dx) && tabs.isAtTop(identityId, tabId)) {
+                                } else if (dy > touchSlop * 2f && dy > kotlin.math.abs(dx) && event.eventTime - event.downTime >= 70L && tabs.isAtTop(identityId, tabId) && !tabs.inInnerScroll(identityId, tabId)) {
                                     pulling = true
                                     startY = event.y
                                     v.parent?.requestDisallowInterceptTouchEvent(true)
                                 }
                             }
                             if (pulling) {
-                                if (!tabs.isAtTop(identityId, tabId)) {
+                                if (!tabs.isAtTop(identityId, tabId) || tabs.inInnerScroll(identityId, tabId)) {
                                     cancelPull() // the page started scrolling, so this is a normal scroll
                                 } else {
                                     val dist = (event.y - startY).coerceAtLeast(0f)
@@ -2547,7 +2783,7 @@ class GeckoPlatformView(
                         }
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (pulling && armed && tabs.isAtTop(identityId, tabId)) beginRefresh() else cancelPull()
+                        if (pulling && armed && tabs.isAtTop(identityId, tabId) && !tabs.inInnerScroll(identityId, tabId)) beginRefresh() else cancelPull()
                         pullCandidate = false
                         pulling = false
                         armed = false
@@ -2742,6 +2978,7 @@ class Core(private val act: FragmentActivity) {
             "sharePage" -> Reply.ui(r) { tabs.sharePage(id, c.s("tabId")); null }
             "homeShortcut" -> Reply.ui(r) { tabs.homeShortcut(id, c.s("tabId")); null }
             "savePdf" -> Reply.ui(r) { tabs.savePdf(id, c.s("tabId")); null }
+            "printPage" -> Reply.ui(r) { tabs.printPage(id, c.s("tabId")); null }
             "pageZoom" -> Reply.ui(r) { tabs.setPageZoom(c.n("percent") ?: 100); null }
             else -> r.notImplemented()
         }
@@ -2776,6 +3013,23 @@ class Core(private val act: FragmentActivity) {
                 } catch (e: Exception) {
                     fail(r, e)
                 }
+            }
+            "ytFormats" -> Io.ui {
+                try {
+                    tabs.askPage(id, c.s("tabId"), c.method, mapOf("videoId" to c.s("videoId")), 20000L) { res ->
+                        if (res == null || res.isEmpty()) Reply.fail(r, "NO_PAGE_SCRIPT", "The page could not be reached. Reload the video and try again") else Reply.ok(r, res)
+                    }
+                } catch (e: Exception) {
+                    fail(r, e)
+                }
+            }
+            "ytDownload" -> Reply.ui(r) {
+                ids.open(id)
+                downloads.startYt(
+                    id, c.s("token"), c.s("name"), c.s("videoUrl"), c.s("audioUrl"),
+                    (c.argument<Number>("videoSize") ?: 0L).toLong(), (c.argument<Number>("audioSize") ?: 0L).toLong(),
+                    (c.argument<Number>("maxBytes") ?: 0L).toLong()
+                ); null
             }
             "rulesRemove" -> Io.ui {
                 try {
@@ -4156,6 +4410,48 @@ class MainActivity : FlutterFragmentActivity() {
     }
     private var pdfStream: java.io.InputStream? = null
     /** Asks where to save a PDF made from the current page, then writes it there. */
+    fun printPdf(stream: java.io.InputStream, name: String) {
+        Thread {
+            val file = File(cacheDir, "print_page.pdf")
+            try {
+                stream.use { ins -> file.outputStream().use { os -> ins.copyTo(os) } }
+                runOnUiThread {
+                    try {
+                        val pm = getSystemService(android.content.Context.PRINT_SERVICE) as android.print.PrintManager
+                        pm.print(name, object : android.print.PrintDocumentAdapter() {
+                            override fun onLayout(
+                                oldAttributes: android.print.PrintAttributes?, newAttributes: android.print.PrintAttributes?,
+                                cancellationSignal: android.os.CancellationSignal?, callback: android.print.PrintDocumentAdapter.LayoutResultCallback,
+                                extras: Bundle?
+                            ) {
+                                if (cancellationSignal?.isCanceled == true) { callback.onLayoutCancelled(); return }
+                                val info = android.print.PrintDocumentInfo.Builder(name + ".pdf")
+                                    .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                                    .setPageCount(android.print.PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                                    .build()
+                                callback.onLayoutFinished(info, true)
+                            }
+                            override fun onWrite(
+                                pages: Array<out android.print.PageRange>?, destination: android.os.ParcelFileDescriptor,
+                                cancellationSignal: android.os.CancellationSignal?, callback: android.print.PrintDocumentAdapter.WriteResultCallback
+                            ) {
+                                try {
+                                    file.inputStream().use { i -> java.io.FileOutputStream(destination.fileDescriptor).use { o -> i.copyTo(o) } }
+                                    callback.onWriteFinished(arrayOf(android.print.PageRange.ALL_PAGES))
+                                } catch (e: Exception) {
+                                    callback.onWriteFailed(e.message)
+                                }
+                            }
+                        }, null)
+                    } catch (e: Exception) {
+                        android.widget.Toast.makeText(this, "Printing is not available on this device", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                try { stream.close() } catch (_: Exception) { }
+            }
+        }.start()
+    }
     fun savePdf(stream: java.io.InputStream, name: String) {
         if (pdfStream != null) { try { stream.close() } catch (e: Exception) { }; return }
         pdfStream = stream
@@ -4469,6 +4765,7 @@ class TabRecord(val id: String, val identityId: String) {
     var blocked = 0
     var state = ""
     @Volatile var scrollY = 0f
+    @Volatile var innerScroll = false
     var historyRow = -1L
     var lastUsed = System.currentTimeMillis()
     var port: WebExtension.Port? = null
@@ -4539,12 +4836,13 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }, "ghostleaf")
     }
     private fun fromPage(tab: TabRecord, m: JSONObject) {
+        if (m.optString("cmd") == "inner") { tab.innerScroll = m.optBoolean("v", false); return }
         val rid = m.optString("rid")
         val cb = tab.waiting.remove(rid) ?: return
         cb(jsonToMap(m))
     }
     /** Asks the page script for something (reader text, site report). Times out after five seconds. */
-    fun askPage(identityId: String, tabId: String, cmd: String, payload: Map<String, Any?> = emptyMap(), done: (Map<String, Any?>?) -> Unit) {
+    fun askPage(identityId: String, tabId: String, cmd: String, payload: Map<String, Any?> = emptyMap(), timeoutMs: Long = 5000L, done: (Map<String, Any?>?) -> Unit) {
         val tab = owned(identityId, tabId)
         val port = tab.port
         if (port == null) { done(null); return }
@@ -4553,7 +4851,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         val message = JSONObject().put("cmd", cmd).put("rid", rid)
         payload.forEach { (key, value) -> message.put(key, value) }
         port.postMessage(message)
-        Io.main.postDelayed({ tab.waiting.remove(rid)?.invoke(emptyMap()) }, 5000)
+        Io.main.postDelayed({ tab.waiting.remove(rid)?.invoke(emptyMap()) }, timeoutMs)
     }
     private fun filterConfig(identityId: String): JSONObject {
         val prefs = ctx.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -5107,6 +5405,16 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             { _ -> android.widget.Toast.makeText(main, "This page could not be saved as a PDF", android.widget.Toast.LENGTH_SHORT).show() }
         )
     }
+    fun printPage(identityId: String, tabId: String) {
+        val t = owned(identityId, tabId)
+        val main = activity as? MainActivity ?: return
+        val session = t.session ?: return
+        val name = (if (t.title.isNotBlank()) t.title else "page").replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().take(60).ifEmpty { "page" }
+        session.saveAsPdf().accept(
+            { stream -> if (stream != null) main.printPdf(stream, name) },
+            { _ -> android.widget.Toast.makeText(main, "This page could not be prepared for printing", android.widget.Toast.LENGTH_SHORT).show() }
+        )
+    }
     /** Page text size in percent, applied to every tab. */
     fun setPageZoom(percent: Int) {
         try { GeckoHost.peek()?.settings?.fontSizeFactor = percent.coerceIn(50, 200) / 100f } catch (e: Exception) { }
@@ -5177,6 +5485,8 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     }
     fun isAtTop(identityId: String, tabId: String): Boolean =
         owned(identityId, tabId).scrollY <= 0.5f
+    fun inInnerScroll(identityId: String, tabId: String): Boolean = owned(identityId, tabId).innerScroll
+    fun clearInnerScroll(identityId: String, tabId: String) { owned(identityId, tabId).innerScroll = false }
     fun isLoading(identityId: String, tabId: String): Boolean =
         owned(identityId, tabId).loading
     /** Native GeckoView long-press menu for links, images and media. */
@@ -5327,7 +5637,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         t.lastUsed = System.currentTimeMillis()
         for (o in tabs.values) {
             val s = o.session ?: continue
-            if (o !== t) { try { s.setActive(false) } catch (e: Exception) { } }
+            if (o !== t && o.id !in playingTabs) { try { s.setActive(false) } catch (e: Exception) { } }
         }
         persistSoon(identityId)
     }
@@ -7687,6 +7997,16 @@ class GeckoApi {
   static Future<void> sharePage(String identityId, String tabId) => _call(_tabs, 'sharePage', {'identityId': identityId, 'tabId': tabId});
   static Future<void> homeShortcut(String identityId, String tabId) => _call(_tabs, 'homeShortcut', {'identityId': identityId, 'tabId': tabId});
   static Future<void> savePdf(String identityId, String tabId) => _call(_tabs, 'savePdf', {'identityId': identityId, 'tabId': tabId});
+  static Future<void> printPage(String identityId, String tabId) => _call(_tabs, 'printPage', {'identityId': identityId, 'tabId': tabId});
+  static Future<Map<Object?, Object?>> ytFormats(String identityId, String tabId, String videoId) async {
+    final d = await _call(_browser, 'ytFormats', {'identityId': identityId, 'tabId': tabId, 'videoId': videoId});
+    return d is Map ? Map<Object?, Object?>.from(d) : const <Object?, Object?>{};
+  }
+  static Future<void> ytDownload(String identityId, String token, String name, String videoUrl, String audioUrl, int videoSize, int audioSize, int maxBytes) =>
+      _call(_browser, 'ytDownload', {
+        'identityId': identityId, 'token': token, 'name': name, 'videoUrl': videoUrl, 'audioUrl': audioUrl,
+        'videoSize': videoSize, 'audioSize': audioSize, 'maxBytes': maxBytes,
+      });
   static Future<void> setPageZoom(String identityId, int percent) => _call(_tabs, 'pageZoom', {'identityId': identityId, 'percent': percent});
   static Future<void> exitFullscreen(String identityId, String tabId) => _call(_tabs, 'exitFullscreen', {'identityId': identityId, 'tabId': tabId});
   static Future<void> hideIdentity(String identityId) => _call(_tabs, 'hide', {'identityId': identityId});
@@ -7972,6 +8292,14 @@ class IdentityController extends ChangeNotifier {
       await downloads.enqueue(url: url, fileName: name, mime: mime.isEmpty ? null : mime);
       if (token.isNotEmpty) await _safe(() => GeckoApi.downloadCancel(identity, token));
     }
+  }
+  Future<void> startVideoDownload({required String name, required String page, required String videoUrl, required String audioUrl, required int videoSize, required int audioSize}) async {
+    final identity = activeId;
+    if (identity == null) return;
+    final token = 'yt${DateTime.now().microsecondsSinceEpoch}';
+    _tokenOwner[token] = identity;
+    downloads.trackSession(token: token, identityId: identity, url: Uri.parse(page), fileName: name, mime: audioUrl.isNotEmpty && videoUrl.isEmpty ? 'audio/mp4' : 'video/mp4', total: videoSize + audioSize);
+    await _safe(() => GeckoApi.ytDownload(identity, token, name, videoUrl, audioUrl, videoSize, audioSize, settings.maxDownloadMiB * 1024 * 1024));
   }
   Future<void> declineDownload(Map<Object?, Object?> offer) async {
     final identity = (offer['identityId'] ?? '').toString();
@@ -8754,31 +9082,36 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _urlFocus.requestFocus();
     _urlCtl.selection = TextSelection(baseOffset: 0, extentOffset: _urlCtl.text.length);
   }
-  Future<void> _showMoreSheet() async {
-    final actions = <(String, IconData, String)>[
-      ('newTab', Icons.add_box_outlined, 'New tab'),
-      ('bookmark', Icons.bookmark_add_outlined, 'Bookmark this page'),
-      ('saveLater', Icons.bookmark_added_outlined, 'Save to reading list'),
-      ('readingList', Icons.bookmark_added_outlined, 'Open reading list'),
-      ('history', Icons.history, 'History'),
-      ('downloads', Icons.download_outlined, 'Downloads and vault'),
-      ('passwords', Icons.key_outlined, 'Password vault'),
-      ('reader', Icons.chrome_reader_mode_outlined, 'Reader mode'),
-      ('translate', Icons.translate, 'Translate page'),
-      ('find', Icons.search, 'Find in page'),
-      ('desktop', Icons.desktop_windows_outlined, 'Toggle desktop site'),
-      ('copyLink', Icons.link, 'Copy page link'),
-      ('share', Icons.share_outlined, 'Share page'),
-      ('textSize', Icons.format_size, 'Page text size'),
-      ('pdf', Icons.picture_as_pdf_outlined, 'Save as PDF'),
-      ('homeShortcut', Icons.add_to_home_screen, 'Add to Home screen'),
-      ('report', Icons.shield_outlined, 'Site privacy report'),
-      ('probe', Icons.radar, 'Probe and rules'),
-      ('security', Icons.security, 'Security centre'),
-      ('privacy', Icons.privacy_tip_outlined, 'Privacy centre'),
-      ('settings', Icons.settings_outlined, 'Settings'),
-      ('exit', Icons.exit_to_app, 'Exit GhostLeaf'),
-    ];
+  Future<void> _showMoreSheet() => _showActionSheet('More', const [
+        ('newTab', Icons.add_box_outlined, 'New tab'),
+        ('bookmark', Icons.bookmark_add_outlined, 'Bookmark this page'),
+        ('pageTools', Icons.web_outlined, 'Page tools  ›'),
+        ('history', Icons.history, 'History'),
+        ('readingList', Icons.bookmark_added_outlined, 'Reading list'),
+        ('downloads', Icons.download_outlined, 'Downloads and vault'),
+        ('passwords', Icons.key_outlined, 'Password vault'),
+        ('report', Icons.shield_outlined, 'Site privacy report'),
+        ('probe', Icons.radar, 'Probe and rules'),
+        ('security', Icons.security, 'Security centre'),
+        ('privacy', Icons.privacy_tip_outlined, 'Privacy centre'),
+        ('settings', Icons.settings_outlined, 'Settings'),
+        ('exit', Icons.exit_to_app, 'Exit GhostLeaf'),
+      ]);
+  Future<void> _showPageTools() => _showActionSheet('Page tools', const [
+        ('find', Icons.search, 'Find in page'),
+        ('reader', Icons.chrome_reader_mode_outlined, 'Reader mode'),
+        ('translate', Icons.translate, 'Translate page'),
+        ('desktop', Icons.desktop_windows_outlined, 'Toggle desktop site'),
+        ('textSize', Icons.format_size, 'Page text size'),
+        ('saveLater', Icons.bookmark_added_outlined, 'Save to reading list'),
+        ('copyLink', Icons.link, 'Copy page link'),
+        ('share', Icons.share_outlined, 'Share page'),
+        ('pdf', Icons.picture_as_pdf_outlined, 'Save as PDF'),
+        ('print', Icons.print_outlined, 'Print page'),
+        ('ytDownload', Icons.download_for_offline_outlined, 'Download YouTube video'),
+        ('homeShortcut', Icons.add_to_home_screen, 'Add to Home screen'),
+      ]);
+  Future<void> _showActionSheet(String title, List<(String, IconData, String)> actions) async {
     final dark = Theme.of(context).brightness == Brightness.dark;
     await showModalBottomSheet<void>(
       context: context,
@@ -8788,23 +9121,22 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         child: Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.88),
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.80),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(8, 4, 8, 10),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 4, 8, 10),
                 child: Row(children: [
-                  Expanded(child: Text('More', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
-                  Text('All actions', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                  Expanded(child: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
                 ]),
               ),
               Flexible(
                 child: GridView.count(
                   crossAxisCount: 2,
-                  mainAxisSpacing: 5,
+                  mainAxisSpacing: 6,
                   crossAxisSpacing: 7,
                   childAspectRatio: 2.85,
                   shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
+                  physics: const ClampingScrollPhysics(),
                   children: [
                     for (final action in actions)
                       Material(
@@ -9005,6 +9337,94 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     } on NativeFailure catch (e) {
       _toast(e.toString());
     }
+  }
+  String? _youtubeId(String url) {
+    final u = Uri.tryParse(url);
+    if (u == null) return null;
+    final h = u.host.toLowerCase();
+    String? id;
+    if (h == 'youtu.be') {
+      id = u.pathSegments.isNotEmpty ? u.pathSegments.first : null;
+    } else if (h == 'youtube.com' || h.endsWith('.youtube.com')) {
+      if (u.path == '/watch') {
+        id = u.queryParameters['v'];
+      } else if (u.pathSegments.length >= 2 && {'shorts', 'embed', 'live'}.contains(u.pathSegments.first)) {
+        id = u.pathSegments[1];
+      }
+    }
+    return id != null && RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(id) ? id : null;
+  }
+  Future<void> _downloadYoutube() async {
+    final id = _c.activeId;
+    final tab = _c.selected;
+    if (id == null || tab == null) return _toast('Open a YouTube video first');
+    final vid = _youtubeId(tab.url);
+    if (vid == null) return _toast('Open a YouTube video page first');
+    if (_s.useTor) return _toast('Video downloads connect straight to YouTube, so they are off while Tor is on');
+    _toast('Looking up the available qualities…');
+    Map<Object?, Object?> res;
+    try {
+      res = await GeckoApi.ytFormats(id, tab.id, vid);
+    } on NativeFailure catch (e) {
+      return _toast(e.toString());
+    }
+    if (!mounted) return;
+    final err = res['error'];
+    if (err != null) return _toast(err.toString());
+    final list = res['formats'];
+    final formats = <Map<Object?, Object?>>[
+      if (list is List)
+        for (final f in list)
+          if (f is Map) Map<Object?, Object?>.from(f),
+    ];
+    if (formats.isEmpty) return _toast('No downloadable qualities were found for this video');
+    final title = (res['title'] ?? 'video').toString();
+    final pick = await showModalBottomSheet<Map<Object?, Object?>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kBar,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.75),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 2),
+              child: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text('Choose a quality. Only save videos you are allowed to download.', style: TextStyle(fontSize: 11, color: Colors.white54)),
+            ),
+            Flexible(
+              child: ListView(shrinkWrap: true, children: [
+                for (final f in formats)
+                  ListTile(
+                    leading: Icon(f['kind'] == 'audio' ? Icons.audiotrack_outlined : Icons.videocam_outlined, color: kGreen),
+                    title: Text((f['label'] ?? '').toString()),
+                    subtitle: Text(_size(((f['size'] as num?) ?? 0).toInt())),
+                    onTap: () => Navigator.pop(ctx, f),
+                  ),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+    if (pick == null || !mounted) return;
+    var base = title.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '').trim();
+    if (base.length > 80) base = base.substring(0, 80).trim();
+    if (base.isEmpty) base = 'video';
+    final label = (pick['kind'] == 'audio') ? 'audio' : (pick['label'] ?? '').toString();
+    final name = '$base $label.${(pick['ext'] ?? 'mp4').toString()}';
+    await _c.startVideoDownload(
+      name: name,
+      page: 'https://www.youtube.com/watch?v=$vid',
+      videoUrl: (pick['vurl'] ?? '').toString(),
+      audioUrl: (pick['aurl'] ?? '').toString(),
+      videoSize: ((pick['vsize'] as num?) ?? 0).toInt(),
+      audioSize: ((pick['asize'] as num?) ?? 0).toInt(),
+    );
+    _toast('Added to downloads');
   }
   Future<void> _tabCommand(Future<void> Function(String, String) action) async {
     final id = _c.activeId;
@@ -9334,6 +9754,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     switch (v) {
       case 'newTab':
         return _c.newTab();
+      case 'pageTools':
+        return _showPageTools();
       case 'bookmark':
         return _bookmarkThis();
       case 'bookmarks':
@@ -9358,6 +9780,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _tabCommand(GeckoApi.sharePage);
       case 'pdf':
         return _tabCommand(GeckoApi.savePdf);
+      case 'print':
+        return _tabCommand(GeckoApi.printPage);
+      case 'ytDownload':
+        return _downloadYoutube();
       case 'homeShortcut':
         return _tabCommand(GeckoApi.homeShortcut);
       case 'textSize':
