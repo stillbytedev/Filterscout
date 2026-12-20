@@ -28,6 +28,9 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
     <uses-feature android:name="android.hardware.location" android:required="false" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:label="GhostLeaf"
         android:name="${applicationName}"
@@ -37,6 +40,7 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="true">
+        <service android:name=".MediaPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -46,6 +50,7 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
+            android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="io.flutter.embedding.android.NormalTheme"
                        android:resource="@style/NormalTheme" />
@@ -166,6 +171,7 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
     try {
       if (typeof browser === 'undefined' || !browser.runtime || !browser.runtime.sendMessage) return;
       browser.runtime.sendMessage({ cmd: 'ghostleaf-cosmetic' }).then(function (res) {
+        if (res && res.protected === false && styleEl && typeof ghostleafBehavior !== 'undefined') ghostleafBehavior.start();
         if (!res || !res.css || listStyleEl || !styleEl) return;
         listStyleEl = document.createElement('style');
         listStyleEl.textContent = res.css;
@@ -187,6 +193,7 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
       } else if (!on && styleEl) {
         styleEl.remove();
         styleEl = null;
+        if (typeof ghostleafBehavior !== 'undefined') ghostleafBehavior.stop();
         if (listStyleEl) { listStyleEl.remove(); listStyleEl = null; }
         if (unlockStyle) { unlockStyle.remove(); unlockStyle = null; }
       }
@@ -270,9 +277,9 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
         } catch (e) { port.postMessage(base); }
         return;
       }
-      else if (m.cmd === 'probe' || m.cmd === 'rules' || m.cmd === 'rulesRemove') {
+      else if (m.cmd === 'probe' || m.cmd === 'rules' || m.cmd === 'rulesRemove' || m.cmd === 'rulesUpdate') {
         try {
-          browser.runtime.sendMessage({ cmd: 'ghostleaf-' + (m.cmd === 'rulesRemove' ? 'rules-remove' : m.cmd), site: m.site }).then(function (r) {
+          browser.runtime.sendMessage({ cmd: 'ghostleaf-' + (m.cmd === 'rulesRemove' ? 'rules-remove' : m.cmd === 'rulesUpdate' ? 'rules-update' : m.cmd), site: m.site }).then(function (r) {
             var out = r && typeof r === 'object' ? r : {};
             out.rid = m.rid;
             port.postMessage(out);
@@ -299,9 +306,33 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
 })();
 GHOSTLEAF_EOF
 mkdir -p tooling
+cat > LICENSE <<'GHOSTLEAF_EOF'
+GhostLeaf
+Copyright (c) 2026 Vijay Kumar. All rights reserved.
+
+This software, including its source code, filter rules, documentation and build scripts, is proprietary.
+No licence is granted to copy, modify, distribute, sublicense, sell or reverse engineer it, except as the
+author expressly permits in writing, or as the terms in TERMS.txt allow for use of the released app.
+
+Third-party components keep their own licences. In particular, GeckoView is licensed under the Mozilla Public
+License 2.0, and Flutter and its packages under their own (mostly permissive) licences. Nothing here changes
+those licences. Their notices are shown in the app under Settings, Licences.
+GHOSTLEAF_EOF
+cat > TERMS.txt <<'GHOSTLEAF_EOF'
+GhostLeaf terms of use (draft, to be reviewed before public release)
+
+1. You may install and use the released GhostLeaf app for your own personal use.
+2. You may not copy, redistribute, sell, rent or reverse engineer the app or its rules, except where the law
+   allows it despite this term.
+3. The app is provided as is, without warranty. The author is not liable for damages from its use, to the
+   extent the law allows.
+4. GhostLeaf blocks ads and trackers on a best-effort basis. It cannot guarantee that every ad or tracker is
+   blocked or that every website works.
+5. Open-source components in the app are covered by their own licences, shown in Settings, Licences.
+GHOSTLEAF_EOF
 cat > tooling/compile_filters.py <<'GHOSTLEAF_EOF'
 #!/usr/bin/env python3
-"""Compiles Adblock Plus style filter lists (EasyList, EasyPrivacy) into GhostLeaf's compact filters.json.
+"""Compiles GhostLeaf's own filter rules (Adblock Plus rule syntax) into GhostLeaf's compact filters.json.
 
 Only network-blocking rules and plain CSS element-hiding rules are kept. Anything the engine cannot honour exactly
 (redirects, scriptlets, procedural cosmetics, regex rules, header/CSP rules, popups) is dropped instead of guessed.
@@ -556,6 +587,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--empty', action='store_true')
     ap.add_argument('--min-rules', type=int, default=0)
+    ap.add_argument('--stamp', help='UTC version stamp YYYYMMDDHHMMSS (default: now)')
     a = ap.parse_args()
     if a.empty:
         data, stats = None, {}
@@ -575,6 +607,10 @@ def main():
             domains.add(d)
         data['adult'] = sorted(domains)
         stats['adult'] = len(domains)
+    if data is not None:
+        data['stamp'] = a.stamp or datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d%H%M%S')
+        if not re.fullmatch(r'\d{14}', data['stamp']):
+            sys.exit('--stamp must be 14 digits (YYYYMMDDHHMMSS)')
     body = 'null' if a.empty else json.dumps(data, separators=(',', ':'))
     with open(a.out, 'w', encoding='utf-8') as f:
         if a.out.endswith('.js'):
@@ -707,6 +743,7 @@ cat > tooling/ghostleaf-filters.txt <<'GHOSTLEAF_EOF'
 ||adsrvr.org^$third-party
 ! ---------- Self-hosted copies of ad scripts (served from the site's own domain) ----------
 /adsbygoogle.js$script
+||imasdk.googleapis.com/js/sdkloader/$script
 /show_ads.js$script
 /show_ads_impl.js$script
 /pubads_impl.js$script
@@ -946,6 +983,99 @@ GHOSTLEAF_EOF
 cat > android/app/src/main/assets/ghostleaf/filters_data.js <<'GHOSTLEAF_EOF'
 var GHOSTLEAF_FILTERS = null;
 GHOSTLEAF_EOF
+cat > tooling/verify_rules.js <<'GHOSTLEAF_EOF'
+#!/usr/bin/env node
+'use strict';
+// Checks a compiled rule set before it is published or shipped: it must be big enough, must still block known
+// ads, and must NOT block banking, government, sign-in, payment or ordinary first-party files.
+// Usage: node tooling/verify_rules.js --rules rules.json [--assets android/app/src/main/assets/ghostleaf/] [--min-ads N] [--min-priv N]
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const args = {};
+for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
+const dir = (args.assets || 'android/app/src/main/assets/ghostleaf/').replace(/\/?$/, '/');
+if (!args.rules) { console.error('--rules is required'); process.exit(2); }
+const data = JSON.parse(fs.readFileSync(args.rules, 'utf8').replace(/^\s*var GHOSTLEAF_FILTERS\s*=\s*/, '').replace(/;\s*$/, ''));
+const minAds = Number(args['min-ads'] || 50);
+const minPriv = Number(args['min-priv'] || 0);
+
+const count = (set) => {
+  let n = 0;
+  for (const side of [set.block]) {
+    for (const k of Object.keys(side.h || {})) n += side.h[k].length;
+    for (const k of Object.keys(side.t || {})) n += side.t[k].length;
+    n += (side.g || []).length;
+  }
+  return n;
+};
+const ads = count(data.net.ads), priv = count(data.net.priv);
+assert.ok(ads >= minAds, 'advertising rules: ' + ads + ' (need at least ' + minAds + ')');
+assert.ok(priv >= minPriv, 'analytics rules: ' + priv + ' (need at least ' + minPriv + ')');
+assert.ok(Array.isArray(data.adult) && data.adult.length > 20, 'adult list is missing');
+assert.ok(/^\d{14}$/.test(String(data.stamp)), 'stamp must be a UTC timestamp, got ' + data.stamp);
+
+let requestHandler = null, mh = null;
+const browser = {
+  runtime: { onMessage: { addListener(h) { mh = h; } } }, tabs: { onRemoved: { addListener() {} } },
+  webRequest: { onBeforeRequest: { addListener(h) { requestHandler = h; } } }
+};
+const hostsFile = fs.existsSync(dir + 'blocked_hosts.js') ? fs.readFileSync(dir + 'blocked_hosts.js', 'utf8') : 'var GHOSTLEAF_RULES_BY_CATEGORY = {}; var GHOSTLEAF_BLOCKED_HOSTS = [];';
+const source = hostsFile + '\nvar GHOSTLEAF_FILTERS = ' + JSON.stringify(data) + ';\n' + fs.readFileSync(dir + 'background.js', 'utf8');
+vm.runInNewContext(source, { browser, URL, Set, Map, Object, String, Number, Math, Array, RegExp, Promise });
+const hit = (url, type, origin) => requestHandler({ url, tabId: 1, type, originUrl: origin }).cancel === true;
+
+assert.equal(hit('https://securepubads.g.doubleclick.net/tag/js/gpt.js', 'script', 'https://example.com/'), true, 'known ad script must be blocked');
+assert.equal(hit('https://www.google-analytics.com/analytics.js', 'script', 'https://example.com/'), true, 'known tracker must be blocked');
+
+const dnb = [
+  'onlinesbi.sbi', 'sbi.co.in', 'hdfcbank.com', 'icicibank.com', 'axisbank.com', 'kotak.com', 'paytm.com', 'phonepe.com',
+  'razorpay.com', 'npci.org.in', 'zerodha.com', 'groww.in', 'policybazaar.com', 'uidai.gov.in', 'incometax.gov.in',
+  'gst.gov.in', 'digilocker.gov.in', 'passportindia.gov.in', 'epfindia.gov.in', 'irctc.co.in', 'wikipedia.org', 'github.com',
+  'netflix.com', 'chatgpt.com', 'claude.ai', 'whatsapp.com', 'canva.com', 'live.com', 'microsoft.com', 'google.com', 'youtube.com',
+  'amazon.in', 'flipkart.com', 'reddit.com', 'x.com', 'linkedin.com', 'instagram.com', 'facebook.com', 'apple.com', 'paypal.com'
+];
+const problems = [];
+const check = (url, type, origin, why) => { if (hit(url, type, origin)) problems.push(why + ': ' + url + ' (' + type + ')'); };
+for (const d of dnb) {
+  const page = 'https://www.' + d + '/login';
+  for (const [path, type] of [['/', 'main_frame'], ['/static/app.js', 'script'], ['/assets/main.css', 'stylesheet'], ['/api/v1/session', 'xmlhttprequest'],
+    ['/assets/logo.png', 'image'], ['/embed', 'sub_frame'], ['/fonts/a.woff2', 'font'], ['/login', 'main_frame']]) {
+    check('https://www.' + d + path, type, type === 'main_frame' ? undefined : page, 'first-party file blocked');
+  }
+}
+for (const [url, type] of [
+  ['https://www.google.com/recaptcha/api.js', 'script'], ['https://www.gstatic.com/recaptcha/releases/x/recaptcha__en.js', 'script'],
+  ['https://www.google.com/recaptcha/api2/anchor?k=1', 'sub_frame'], ['https://challenges.cloudflare.com/turnstile/v0/api.js', 'script'],
+  ['https://js.hcaptcha.com/1/api.js', 'script'], ['https://checkout.razorpay.com/v1/checkout.js', 'script'],
+  ['https://api.razorpay.com/v1/standard_checkout/payments', 'xmlhttprequest'], ['https://accounts.google.com/gsi/client', 'script'],
+  ['https://login.microsoftonline.com/common/oauth2/v2.0/authorize', 'sub_frame'],
+  ['https://appleid.cdn-apple.com/appleauth/static/jsapi/appleid/1/en_US/appleid.auth.js', 'script'],
+  ['https://js.stripe.com/v3/', 'script'], ['https://www.paypal.com/sdk/js?client-id=x', 'script'],
+  ['https://upload.wikimedia.org/wikipedia/commons/a/a9/logo.png', 'image'], ['https://github.githubassets.com/assets/app.js', 'script'],
+  ['https://fonts.gstatic.com/s/roboto/v30/x.woff2', 'font'], ['https://fonts.googleapis.com/css2?family=Roboto', 'stylesheet'],
+  ['https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js', 'script'], ['https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js', 'script'],
+  ['https://www.youtube.com/s/player/abc/player_ias.vflset/en_US/base.js', 'script'], ['https://www.youtube.com/youtubei/v1/player?key=x', 'xmlhttprequest']
+]) check(url, type, 'https://www.sbi.co.in/login', 'sign-in, payment or shared infrastructure blocked');
+const yt = 'https://www.youtube.com/watch?v=x';
+check('https://www.youtube.com/watch?v=x', 'main_frame', undefined, 'YouTube page blocked');
+check('https://i.ytimg.com/vi/abc/hqdefault.jpg', 'image', yt, 'YouTube thumbnail blocked');
+check('https://rr1---sn-abc.googlevideo.com/videoplayback?id=1', 'media', yt, 'YouTube video stream blocked');
+check('https://x.com/i/api/graphql/abc/HomeTimeline', 'xmlhttprequest', 'https://x.com/home', 'X timeline blocked');
+const adultList = fs.readFileSync('tooling/ghostleaf-adult.txt', 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('!'));
+for (const d of dnb) for (const a of adultList) if (a === d || a.endsWith('.' + d) || d.endsWith('.' + a)) problems.push('adult list contains protected site ' + d);
+for (const a of data.adult) for (const d of dnb) if (a === d || a.endsWith('.' + d)) problems.push('compiled adult list contains protected site ' + d);
+if (problems.length) {
+  console.error('Rule set REJECTED, ' + problems.length + ' problem(s):');
+  for (const p of problems.slice(0, 40)) console.error('  ' + p);
+  process.exit(1);
+}
+console.log('Rule set OK: ' + ads + ' advertising rules, ' + priv + ' analytics rules, stamp ' + data.stamp);
+GHOSTLEAF_EOF
+cat > android/app/src/main/assets/ghostleaf/update_config.js <<'GHOSTLEAF_EOF'
+var GHOSTLEAF_UPDATE = { url: '', key: '', auto: true };
+GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/assets/ghostleaf/manifest.json)"
 cat > android/app/src/main/assets/ghostleaf/manifest.json <<'GHOSTLEAF_EOF'
 {
@@ -954,17 +1084,405 @@ cat > android/app/src/main/assets/ghostleaf/manifest.json <<'GHOSTLEAF_EOF'
   "version": "2.0",
   "description": "Built-in privacy and page tools. No third-party add-ons or remote code.",
   "browser_specific_settings": { "gecko": { "id": "ghostleaf@ghostleaf.app" } },
-  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "storage", "<all_urls>"],
-  "background": {"scripts": ["blocked_hosts.js", "filters_data.js", "background.js"]},
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "storage", "unlimitedStorage", "<all_urls>"],
+  "web_accessible_resources": ["resources/*"],
+  "background": {"scripts": ["blocked_hosts.js", "filters_data.js", "update_config.js", "background.js"]},
   "content_scripts": [
     {
       "matches": ["https://*/*"],
-      "js": ["content.js"],
+      "js": ["behavior.js", "content.js"],
       "run_at": "document_start",
       "all_frames": false
     }
   ]
 }
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/googletag.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for Google Publisher Tag. Pages that expect googletag to exist keep working;
+// no ad is ever requested or shown.
+(function () {
+  'use strict';
+  var w = window;
+  var previous = w.googletag;
+  function noopObject(overrides) {
+    var store = overrides || {};
+    var target = function () {};
+    var proxy = new Proxy(target, {
+      get: function (t, key) {
+        if (typeof key === 'symbol' || key === 'then') return undefined;
+        if (Object.prototype.hasOwnProperty.call(store, key)) return store[key];
+        return function () { return proxy; };
+      },
+      set: function (t, key, value) { store[key] = value; return true; },
+      has: function () { return true; },
+      apply: function () { return proxy; }
+    });
+    return proxy;
+  }
+  var slot = noopObject({
+    getSlotElementId: function () { return ''; }, getAdUnitPath: function () { return ''; }, getTargeting: function () { return []; },
+    getTargetingKeys: function () { return []; }, get: function () { return null; }, getResponseInformation: function () { return null; },
+    getSizes: function () { return []; }, getServices: function () { return []; }
+  });
+  var pubads = noopObject({
+    getSlots: function () { return []; }, getTargeting: function () { return []; }, getTargetingKeys: function () { return []; },
+    get: function () { return null; }, isInitialLoadDisabled: function () { return true; }, removeEventListener: function () { return true; },
+    getVersion: function () { return ''; }
+  });
+  var sizeBuilder = noopObject({ build: function () { return []; } });
+  var queue = {
+    push: function () {
+      for (var i = 0; i < arguments.length; i++) {
+        try { if (typeof arguments[i] === 'function') arguments[i].call(w); } catch (e) { /* a page callback failed; ignore */ }
+      }
+      return 0;
+    }
+  };
+  var api = noopObject({
+    apiReady: true, pubadsReady: true, cmd: queue,
+    defineSlot: function () { return slot; }, defineOutOfPageSlot: function () { return slot; },
+    pubads: function () { return pubads; }, sizeMapping: function () { return sizeBuilder; },
+    getVersion: function () { return ''; }, enums: {}
+  });
+  var waiting = previous && previous.cmd && typeof previous.cmd.length === 'number' ? Array.prototype.slice.call(previous.cmd) : [];
+  w.googletag = api;
+  for (var k = 0; k < waiting.length; k++) queue.push(waiting[k]);
+})();
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/adsbygoogle.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for Google AdSense. Pages that push to adsbygoogle keep working; no ad is requested.
+(function () {
+  'use strict';
+  var w = window;
+  var list = Array.isArray(w.adsbygoogle) ? w.adsbygoogle : [];
+  list.loaded = true;
+  list.push = function () { return 0; };
+  w.adsbygoogle = list;
+})();
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/analytics.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for Google Analytics (analytics.js and ga.js). Page code that calls ga() or _gaq keeps working
+// and callbacks that pages wait for are still called; nothing is sent.
+(function () {
+  'use strict';
+  var w = window;
+  var queued = w.ga && w.ga.q ? Array.prototype.slice.call(w.ga.q) : [];
+  var tracker = { get: function () { return undefined; }, set: function () {}, send: function () {}, name: 't0' };
+  function ga() {
+    var args = arguments;
+    if (typeof args[0] === 'function') { try { args[0](tracker); } catch (e) { /* ignore */ } return; }
+    for (var i = 0; i < args.length; i++) {
+      var item = args[i];
+      if (item && typeof item === 'object' && typeof item.hitCallback === 'function') {
+        setTimeout(function (cb) { return function () { try { cb(); } catch (e) { /* ignore */ } }; }(item.hitCallback), 0);
+      }
+    }
+  }
+  ga.create = function () { return tracker; };
+  ga.getByName = function () { return tracker; };
+  ga.getAll = function () { return [tracker]; };
+  ga.remove = function () {};
+  ga.loaded = true;
+  w.GoogleAnalyticsObject = 'ga';
+  w.ga = ga;
+  for (var k = 0; k < queued.length; k++) { try { ga.apply(w, queued[k]); } catch (e) { /* ignore */ } }
+  var oldQueue = Array.isArray(w._gaq) ? w._gaq.slice() : [];
+  w._gaq = {
+    push: function () {
+      for (var i = 0; i < arguments.length; i++) { try { if (typeof arguments[i] === 'function') arguments[i](); } catch (e) { /* ignore */ } }
+      return 1;
+    }
+  };
+  w._gaq.push.apply(w._gaq, oldQueue);
+})();
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/gtm.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for Google Tag Manager and gtag.js. dataLayer keeps working and the callbacks that checkout
+// and form pages wait for are still called; no tag is loaded.
+(function () {
+  'use strict';
+  var w = window;
+  var layer = w.dataLayer = w.dataLayer || [];
+  function run(item) {
+    try {
+      if (item && typeof item === 'object') {
+        var cb = item.eventCallback || item.hitCallback;
+        if (typeof cb === 'function') setTimeout(function () { try { cb(); } catch (e) { /* ignore */ } }, 0);
+      }
+    } catch (e) { /* ignore */ }
+  }
+  for (var i = 0; i < layer.length; i++) run(layer[i]);
+  var original = layer.push;
+  layer.push = function () {
+    for (var j = 0; j < arguments.length; j++) run(arguments[j]);
+    return original.apply(layer, arguments);
+  };
+  w.google_tag_manager = w.google_tag_manager || {};
+  if (typeof w.gtag !== 'function') w.gtag = function () { layer.push(arguments); };
+})();
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/ima3.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for the Google IMA video-ad SDK. Players ask for an ad, get an "ad error" straight away and
+// carry on with the video itself.
+(function () {
+  'use strict';
+  var w = window;
+  var g = w.google = w.google || {};
+  function Emitter() { this.handlers = {}; }
+  Emitter.prototype.addEventListener = function (type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); };
+  Emitter.prototype.removeEventListener = function (type, fn) {
+    var list = this.handlers[type] || [];
+    var at = list.indexOf(fn);
+    if (at >= 0) list.splice(at, 1);
+  };
+  Emitter.prototype.emit = function (type, event) {
+    var list = (this.handlers[type] || []).slice();
+    for (var i = 0; i < list.length; i++) { try { list[i](event); } catch (e) { /* ignore */ } }
+  };
+  function AdError() {}
+  AdError.prototype.getErrorCode = function () { return 1005; };
+  AdError.prototype.getVastErrorCode = function () { return 900; };
+  AdError.prototype.getMessage = function () { return 'Ads are not available.'; };
+  AdError.prototype.toString = function () { return 'AdError 1005: Ads are not available.'; };
+  function AdErrorEvent(error) { this.type = 'adError'; this.error = error; }
+  AdErrorEvent.prototype.getError = function () { return this.error; };
+  AdErrorEvent.Type = { AD_ERROR: 'adError' };
+  function AdsLoader() { Emitter.call(this); }
+  AdsLoader.prototype = Object.create(Emitter.prototype);
+  AdsLoader.prototype.requestAds = function () {
+    var self = this;
+    setTimeout(function () { self.emit('adError', new AdErrorEvent(new AdError())); }, 0);
+  };
+  AdsLoader.prototype.contentComplete = function () {};
+  AdsLoader.prototype.destroy = function () {};
+  AdsLoader.prototype.getSettings = function () { return new ImaSdkSettings(); };
+  AdsLoader.prototype.getVersion = function () { return '3.0.0'; };
+  function AdsManagerLoadedEvent() {}
+  AdsManagerLoadedEvent.Type = { ADS_MANAGER_LOADED: 'adsManagerLoaded' };
+  function AdDisplayContainer() {}
+  AdDisplayContainer.prototype.initialize = function () {};
+  AdDisplayContainer.prototype.destroy = function () {};
+  function AdsRequest() {}
+  function AdsRenderingSettings() {}
+  function ImaSdkSettings() {}
+  ImaSdkSettings.prototype.setVpaidMode = function () {};
+  ImaSdkSettings.prototype.setLocale = function () {};
+  ImaSdkSettings.prototype.setPlayerType = function () {};
+  ImaSdkSettings.prototype.setPlayerVersion = function () {};
+  ImaSdkSettings.prototype.setAutoPlayAdBreaks = function () {};
+  ImaSdkSettings.prototype.setNumRedirects = function () {};
+  ImaSdkSettings.prototype.getVersion = function () { return '3.0.0'; };
+  ImaSdkSettings.VpaidMode = { DISABLED: 0, ENABLED: 1, INSECURE: 2 };
+  g.ima = {
+    AdsLoader: AdsLoader, AdsManagerLoadedEvent: AdsManagerLoadedEvent, AdDisplayContainer: AdDisplayContainer, AdsRequest: AdsRequest,
+    AdsRenderingSettings: AdsRenderingSettings, ImaSdkSettings: ImaSdkSettings, AdError: AdError, AdErrorEvent: AdErrorEvent,
+    settings: new ImaSdkSettings(), VERSION: '3.0.0',
+    ViewMode: { NORMAL: 'normal', FULLSCREEN: 'fullscreen' },
+    AdEvent: { Type: { LOADED: 'loaded', STARTED: 'start', COMPLETE: 'complete', ALL_ADS_COMPLETED: 'allAdsCompleted', SKIPPED: 'skip' } }
+  };
+})();
+GHOSTLEAF_EOF
+mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/bait.js <<'GHOSTLEAF_EOF'
+// GhostLeaf stand-in for the small "ads.js" bait files that sites use to detect ad blockers. They look for a variable
+// this file sets; with it set, the site sees nothing unusual.
+(function () {
+  'use strict';
+  var w = window;
+  w.canRunAds = true;
+  w.isAdBlockActive = false;
+  w.adBlockDetected = false;
+})();
+GHOSTLEAF_EOF
+cat > android/app/src/main/assets/ghostleaf/behavior.js <<'GHOSTLEAF_EOF'
+// GhostLeaf behaviour-based ad detection. Besides fixed rules, this looks at what an element does and how it looks:
+// ad-sized frames from other sites, containers that carry ad markers around a frame, invisible full-page links that
+// steal taps, and "turn off your ad blocker" walls. It never touches banking or government sites (the background
+// page tells the content script when a site is protected) and never hides video players, forms or pages' own text.
+var ghostleafBehavior = (function () {
+  'use strict';
+  var AD_SIZES = {
+    '300x250': 1, '336x280': 1, '728x90': 1, '970x90': 1, '970x250': 1, '468x60': 1, '320x50': 1, '320x100': 1,
+    '160x600': 1, '120x600': 1, '300x600': 1, '300x50': 1, '250x250': 1, '200x200': 1, '980x120': 1, '750x100': 1
+  };
+  var EMBED_OK = [
+    'youtube.com', 'youtube-nocookie.com', 'vimeo.com', 'twitch.tv', 'dailymotion.com', 'facebook.com', 'instagram.com', 'x.com',
+    'twitter.com', 'tiktok.com', 'spotify.com', 'soundcloud.com', 'google.com', 'gstatic.com', 'recaptcha.net', 'hcaptcha.com',
+    'cloudflare.com', 'stripe.com', 'paypal.com', 'razorpay.com', 'codepen.io', 'jsfiddle.net', 'openstreetmap.org', 'mapbox.com',
+    'disqus.com', 'typeform.com', 'calendly.com', 'zoom.us', 'microsoft.com', 'live.com', 'apple.com', 'wikipedia.org', 'wikimedia.org',
+    'github.com', 'githubusercontent.com', 'googleusercontent.com', 'netflix.com', 'jwplayer.com', 'jwpcdn.com', 'brightcove.net',
+    'vidyard.com', 'wistia.com', 'wistia.net', 'loom.com', 'cdn.embedly.com', 'embedly.com', 'flickr.com', 'imgur.com'
+  ];
+  var TOKEN_RE = /(?:^|[\s_-])(?:ad|ads|adv|advert|adverts|advertisement|advertisements|adslot|adunit|adbox|adwrap|adwrapper|adcontainer|banner-ad|bannerad|sponsored|dfp)(?:$|[\s_-])/;
+  var WALL_RE = /(?:ad[\s-]?block(?:er|ing)?|disable (?:your )?ad(?:s|[\s-]?block)|turn off (?:your )?ad|whitelist (?:us|this site)|allow ads|ads? (?:help|support|keep|pay))/i;
+  function sizeKey(w, h) { return Math.round(w) + 'x' + Math.round(h); }
+  function sizeMatches(w, h) {
+    if (!(w > 0 && h > 0)) return false;
+    for (var dx = -3; dx <= 3; dx += 1) {
+      for (var dy = -3; dy <= 3; dy += 1) {
+        if (AD_SIZES[sizeKey(w + dx, h + dy)]) return true;
+      }
+    }
+    return false;
+  }
+  function hostIn(host, list) {
+    for (var i = 0; i < list.length; i++) {
+      if (host === list[i] || host.slice(-(list[i].length + 1)) === '.' + list[i]) return true;
+    }
+    return false;
+  }
+  function registrable(host) {
+    var parts = host.split('.');
+    if (parts.length <= 2) return host;
+    var last = parts[parts.length - 1], second = parts[parts.length - 2];
+    var take = (last.length === 2 && second.length <= 3) ? 3 : 2;
+    return parts.slice(-take).join('.');
+  }
+  function sameSite(a, b) { return !!a && !!b && registrable(a) === registrable(b); }
+
+  // f: plain facts about one element. Returns '' when the element looks normal, otherwise why it looks like an ad.
+  function judge(f) {
+    if (!f || f.hasVideo || f.hasForm) return '';
+    if (f.tag === 'iframe' && f.srcHost && hostIn(f.srcHost, EMBED_OK)) return '';
+    if (f.markers) return 'ad markers';
+    if (f.tag === 'iframe' && f.thirdParty && sizeMatches(f.width, f.height)) return 'ad-sized frame from another site';
+    if ((f.hasFrame || sizeMatches(f.width, f.height)) && f.textLen < 200 && TOKEN_RE.test(f.idClass || '')) return 'ad container';
+    if ((f.tag === 'a' || f.tag === 'iframe') && f.thirdParty && (f.position === 'fixed' || f.position === 'absolute') &&
+        f.coverW >= 0.85 && f.coverH >= 0.85 && f.zIndex >= 100 && (f.opacity <= 0.05 || f.transparentBg) && f.textLen === 0) {
+      return 'invisible full-page overlay';
+    }
+    return '';
+  }
+  function isWall(f) {
+    if (!f || f.position !== 'fixed' && f.position !== 'absolute') return false;
+    if (f.coverW < 0.5 || f.coverH < 0.4 || f.zIndex < 10) return false;
+    return f.textLen > 0 && f.textLen < 700 && WALL_RE.test(f.text || '');
+  }
+
+  // ---- DOM side ----
+  var observer = null;
+  var timer = null;
+  var pending = [];
+  var hidden = 0;
+  var pageHost = '';
+  var unlockStyle = null;
+  function hostOfUrl(url) {
+    try { return new URL(url, location.href).hostname.toLowerCase().replace(/\.$/, ''); } catch (e) { return ''; }
+  }
+  function numeric(v, d) { var n = parseFloat(v); return isNaN(n) ? d : n; }
+  function featuresOf(el) {
+    var tag = (el.tagName || '').toLowerCase();
+    var rect = el.getBoundingClientRect();
+    var style = window.getComputedStyle(el);
+    var vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+    var link = tag === 'iframe' ? (el.getAttribute('src') || '') : tag === 'a' ? (el.getAttribute('href') || '') : '';
+    var srcHost = link ? hostOfUrl(link) : '';
+    var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    var bg = style.backgroundColor || '';
+    return {
+      tag: tag, width: rect.width, height: rect.height, srcHost: srcHost,
+      thirdParty: !!srcHost && !sameSite(srcHost, pageHost),
+      idClass: ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase(),
+      markers: !!(el.getAttribute('data-ad-slot') || el.getAttribute('data-ad-client') || el.getAttribute('data-google-query-id') || el.getAttribute('data-adsbygoogle-status')),
+      hasFrame: !!el.querySelector('iframe, ins'),
+      hasVideo: !!el.querySelector('video, audio') || tag === 'video',
+      hasForm: !!el.querySelector('input, textarea, select, form, button'),
+      textLen: text.length, text: text.slice(0, 700),
+      position: style.position, zIndex: numeric(style.zIndex, 0), opacity: numeric(style.opacity, 1),
+      transparentBg: bg === 'transparent' || /rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/.test(bg),
+      coverW: rect.width / vw, coverH: rect.height / vh
+    };
+  }
+  function hide(el) {
+    try {
+      el.style.setProperty('display', 'none', 'important');
+      el.setAttribute('data-ghostleaf-hidden', '1');
+      hidden += 1;
+    } catch (e) { /* element removed meanwhile */ }
+  }
+  function unlockScroll() {
+    try {
+      if (unlockStyle || !document.documentElement) return;
+      unlockStyle = document.createElement('style');
+      unlockStyle.textContent = 'html,body{overflow:auto !important;position:static !important;}';
+      (document.head || document.documentElement).appendChild(unlockStyle);
+    } catch (e) { /* no document yet */ }
+  }
+  function check(el) {
+    if (!el || el.nodeType !== 1 || el.getAttribute('data-ghostleaf-hidden') === '1') return;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag === 'html' || tag === 'body' || tag === 'head' || tag === 'script' || tag === 'style' || tag === 'video') return;
+    var f = featuresOf(el);
+    if (judge(f)) { hide(el); return; }
+    if (el.parentNode === document.body && isWall(f)) { hide(el); unlockScroll(); }
+  }
+  function candidates(root) {
+    var out = [];
+    try {
+      if (root.nodeType !== 1) return out;
+      var tag = (root.tagName || '').toLowerCase();
+      if (tag === 'iframe' || tag === 'ins' || tag === 'a' || (root.parentNode === document.body)) out.push(root);
+      var found = root.querySelectorAll ? root.querySelectorAll('iframe, ins, a[target="_blank"], [data-ad-slot], [data-ad-client], [id], [class]') : [];
+      for (var i = 0; i < found.length && out.length < 400; i++) {
+        var el = found[i];
+        var t = (el.tagName || '').toLowerCase();
+        if (t === 'iframe' || t === 'ins' || t === 'a') { out.push(el); continue; }
+        var ic = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+        if (TOKEN_RE.test(ic) || el.getAttribute('data-ad-slot') || el.getAttribute('data-ad-client')) out.push(el);
+      }
+    } catch (e) { /* ignore odd nodes */ }
+    return out;
+  }
+  function flush() {
+    timer = null;
+    var work = pending;
+    pending = [];
+    var seen = 0;
+    for (var i = 0; i < work.length && seen < 500; i++) {
+      var list = candidates(work[i]);
+      for (var j = 0; j < list.length && seen < 500; j++) { check(list[j]); seen += 1; }
+    }
+  }
+  function queue(node) {
+    pending.push(node);
+    if (pending.length > 200) pending = pending.slice(-200);
+    if (!timer) timer = setTimeout(flush, 1000);
+  }
+  function start() {
+    try {
+      if (observer || !document.documentElement) return;
+      pageHost = (location.hostname || '').toLowerCase();
+      observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          var added = records[i].addedNodes;
+          for (var j = 0; j < added.length; j++) if (added[j].nodeType === 1) queue(added[j]);
+        }
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      var first = function () { queue(document.documentElement); };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', first); else first();
+      setTimeout(first, 2500);
+      setTimeout(first, 7000);
+    } catch (e) { /* page does not allow observers */ }
+  }
+  function stop() {
+    try {
+      if (observer) { observer.disconnect(); observer = null; }
+      if (timer) { clearTimeout(timer); timer = null; }
+      pending = [];
+      if (unlockStyle) { unlockStyle.remove(); unlockStyle = null; }
+    } catch (e) { /* ignore */ }
+  }
+  return { judge: judge, isWall: isWall, sizeMatches: sizeMatches, sameSite: sameSite, start: start, stop: stop, hiddenCount: function () { return hidden; }, check: check, setPageHost: function (h) { pageHost = h; } };
+})();
+GHOSTLEAF_EOF
+cat > android/app/src/main/assets/ghostleaf/resources/noop.js <<'GHOSTLEAF_EOF'
+// intentionally empty
 GHOSTLEAF_EOF
 cat > android/app/src/main/assets/ghostleaf/background.js <<'GHOSTLEAF_EOF'
 'use strict';
@@ -994,11 +1512,12 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (message.cmd === 'ghostleaf-stats') return Promise.resolve(statsFor(sender.tab.id));
   if (message.cmd === 'ghostleaf-probe') return Promise.resolve(probeReport(sender.tab.id));
   if (message.cmd === 'ghostleaf-rules') return Promise.resolve(rulesReport());
+  if (message.cmd === 'ghostleaf-rules-update') return checkForUpdate().then(() => rulesReport());
   if (message.cmd === 'ghostleaf-rules-remove') return Promise.resolve(forgetSite(message.site));
   if (message.cmd === 'ghostleaf-cosmetic') {
     let pageHost = '';
     try { pageHost = new URL(sender.url || (sender.tab && sender.tab.url) || '').hostname.toLowerCase().replace(/\.$/, ''); } catch (_) { pageHost = ''; }
-    return Promise.resolve({ css: pageHost ? cosmeticCss(pageHost) : '' });
+    return Promise.resolve({ css: pageHost ? cosmeticCss(pageHost) : '', protected: !pageHost || isProtectedHost(pageHost) });
   }
   return undefined;
 });
@@ -1068,6 +1587,8 @@ function toSide(side) {
   if (Array.isArray(side.g)) out.g = side.g;
   return out;
 }
+let rulesStamp = '';
+let rulesSource = 'bundled';
 function loadFilterData(data) {
   if (!data || data.v !== 1 || !data.net) return false;
   const map = { ads: 'advertising', priv: 'analytics' };
@@ -1086,6 +1607,7 @@ function loadFilterData(data) {
   }
   if (Array.isArray(data.adult)) ADULT_HOSTS = new Set(data.adult.filter((d) => typeof d === 'string'));
   cosmeticCache.clear();
+  rulesStamp = String(data.stamp || '');
   return true;
 }
 function ruleRegex(rule) {
@@ -1338,7 +1860,10 @@ function probeReport(tabId) {
   return { items: items.slice(0, 200), threshold: LEARN_THRESHOLD };
 }
 function rulesReport() {
-  return { rules: Array.from(learnedSites).sort().slice(0, 2000), total: learnedSites.size };
+  return {
+    rules: Array.from(learnedSites).sort().slice(0, 2000), total: learnedSites.size,
+    version: rulesStamp, source: rulesSource, update: updateStatus.state, updateMessage: updateStatus.message, updatesEnabled: !!(UPDATE_CFG.url && UPDATE_CFG.key)
+  };
 }
 function forgetSite(site) {
   const value = String(site || '').trim().toLowerCase();
@@ -1357,6 +1882,89 @@ function applyStored(stored) {
 }
 if (typeof browser !== 'undefined' && browser.storage && browser.storage.local && typeof browser.storage.local.get === 'function') {
   try { browser.storage.local.get(['learned', 'forgotten']).then(applyStored, () => {}); } catch (_) { /* storage unavailable */ }
+}
+// ---- Signed rule updates ----
+// CI publishes rules.json plus an Ed25519 signature. The public key is built into the app; a bundle that does not
+// verify, is not newer, or is malformed is ignored and the rules already in use stay.
+const UPDATE_CFG = (typeof GHOSTLEAF_UPDATE !== 'undefined' && GHOSTLEAF_UPDATE) || { url: '', key: '', auto: false };
+const MAX_UPDATE_BYTES = 40 * 1024 * 1024;
+let updateRunning = null;
+let updateStatus = { state: UPDATE_CFG.url && UPDATE_CFG.key ? 'idle' : 'disabled', checked: 0, message: '' };
+function b64ToBytes(text) {
+  const bin = atob(String(text).replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function fetchBytes(url, max) {
+  const res = await fetch(url, { cache: 'no-store', credentials: 'omit', redirect: 'follow' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.length > max) throw new Error('response too large');
+  return buf;
+}
+async function verifyBundle(bytes, sigB64) {
+  const key = await crypto.subtle.importKey('raw', b64ToBytes(UPDATE_CFG.key), { name: 'Ed25519' }, false, ['verify']);
+  return crypto.subtle.verify({ name: 'Ed25519' }, key, b64ToBytes(sigB64), bytes);
+}
+// Verifies and installs a bundle. Returns '' on success or the reason it was rejected.
+async function installBundle(bytes, sigB64, mustBeNewer) {
+  let ok = false;
+  try { ok = await verifyBundle(bytes, sigB64); } catch (_) { ok = false; }
+  if (!ok) return 'signature check failed';
+  let parsed;
+  try { parsed = JSON.parse(new TextDecoder().decode(bytes)); } catch (_) { return 'bundle is not valid JSON'; }
+  if (!parsed || parsed.v !== 1 || !parsed.net || !parsed.net.ads || !parsed.net.priv) return 'bundle has the wrong format';
+  const stamp = String(parsed.stamp || '');
+  if (!/^\d{14}$/.test(stamp)) return 'bundle has no valid version';
+  if (mustBeNewer && stamp <= rulesStamp) return 'bundle is not newer';
+  if (!loadFilterData(parsed)) return 'bundle could not be loaded';
+  rulesSource = 'updated';
+  return '';
+}
+function checkForUpdate() {
+  if (updateRunning) return updateRunning;
+  if (!UPDATE_CFG.url || !UPDATE_CFG.key || typeof fetch !== 'function') return Promise.resolve(updateStatus);
+  updateStatus = { state: 'checking', checked: updateStatus.checked, message: '' };
+  updateRunning = (async () => {
+    try {
+      const base = String(UPDATE_CFG.url).replace(/\/+$/, '');
+      const meta = JSON.parse(new TextDecoder().decode(await fetchBytes(base + '/rules-meta.json', 4096)));
+      if (!/^\d{14}$/.test(String(meta.stamp)) || String(meta.stamp) <= rulesStamp) {
+        updateStatus = { state: 'current', checked: Date.now(), message: '' };
+        return updateStatus;
+      }
+      const bytes = await fetchBytes(base + '/rules.json', MAX_UPDATE_BYTES);
+      const sig = new TextDecoder().decode(await fetchBytes(base + '/rules.json.sig', 1024));
+      const why = await installBundle(bytes, sig, true);
+      if (why) {
+        updateStatus = { state: 'rejected', checked: Date.now(), message: why };
+        return updateStatus;
+      }
+      updateStatus = { state: 'updated', checked: Date.now(), message: '' };
+      if (storageReady()) {
+        try { await browser.storage.local.set({ rules: new TextDecoder().decode(bytes), rulesSig: sig.trim() }); } catch (_) { /* keep running without saving */ }
+      }
+    } catch (e) {
+      updateStatus = { state: 'failed', checked: Date.now(), message: String(e && e.message || e).slice(0, 120) };
+    } finally {
+      updateRunning = null;
+    }
+    return updateStatus;
+  })();
+  return updateRunning;
+}
+// Re-verifies stored rules at every start, so a modified copy in storage is never trusted.
+async function applyStoredRules(stored) {
+  if (!stored || typeof stored.rules !== 'string' || typeof stored.rulesSig !== 'string' || !UPDATE_CFG.key) return;
+  try { await installBundle(new TextEncoder().encode(stored.rules), stored.rulesSig, true); } catch (_) { /* ignore */ }
+}
+if (typeof browser !== 'undefined' && browser.storage && browser.storage.local && typeof browser.storage.local.get === 'function') {
+  try { browser.storage.local.get(['rules', 'rulesSig']).then(applyStoredRules, () => {}); } catch (_) { /* storage unavailable */ }
+}
+if (UPDATE_CFG.auto !== false && UPDATE_CFG.url && typeof setTimeout === 'function' && typeof setInterval === 'function') {
+  setTimeout(() => { checkForUpdate(); }, 30000);
+  setInterval(() => { checkForUpdate(); }, 12 * 60 * 60 * 1000);
 }
 function blockCategoryFor(details) {
   try {
@@ -1470,13 +2078,140 @@ function isLocalRequest(rawUrl) {
     return false;
   } catch (_) { return true; }
 }
+// ---- YouTube: remove the ad instructions from the player data before the player reads them ----
+// YouTube's player data lists ad breaks under adPlacements, playerAds and adSlots. Renaming those keys makes the
+// player see no ads. Ads that YouTube stitches into the video stream itself cannot be removed this way.
+const YT_AD_KEYS = /"(adPlacements|playerAds|adSlots)"(\s*:)/g;
+const YT_MAX_BYTES = 6 * 1024 * 1024;
+function isYoutubePlayerData(details) {
+  try {
+    const parsed = new URL(details.url);
+    const host = parsed.hostname.toLowerCase();
+    if (!hostMatches(host, 'youtube.com')) return false;
+    const path = parsed.pathname;
+    if (details.type === 'main_frame') return path === '/watch' || path.startsWith('/shorts/') || path.startsWith('/live/');
+    if (details.type === 'xmlhttprequest') {
+      return path === '/youtubei/v1/player' || path === '/youtubei/v1/next' ||
+        path === '/youtubei/v1/reel/reel_item_watch' || path === '/youtubei/v1/get_watch';
+    }
+  } catch (_) { /* not a URL */ }
+  return false;
+}
+function stripYoutubeAds(text) {
+  return String(text).replace(YT_AD_KEYS, '"gl_$1"$2');
+}
+function rewriteYoutubePlayerData(details) {
+  try {
+    if (!details.requestId || typeof browser.webRequest.filterResponseData !== 'function' || typeof TextDecoder === 'undefined' || typeof TextEncoder === 'undefined') return;
+    const filter = browser.webRequest.filterResponseData(details.requestId);
+    const decoder = new TextDecoder('utf-8');
+    const encoder = new TextEncoder();
+    const chunks = [];
+    let size = 0;
+    let passthrough = false;
+    filter.ondata = (event) => {
+      if (passthrough) { filter.write(event.data); return; }
+      size += event.data.byteLength;
+      if (size > YT_MAX_BYTES) {
+        passthrough = true;
+        for (const chunk of chunks) filter.write(chunk);
+        chunks.length = 0;
+        filter.write(event.data);
+        return;
+      }
+      chunks.push(event.data);
+    };
+    filter.onstop = () => {
+      try {
+        if (!passthrough) {
+          let text = '';
+          for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
+          text += decoder.decode();
+          filter.write(encoder.encode(stripYoutubeAds(text)));
+        }
+      } catch (_) {
+        if (!passthrough) for (const chunk of chunks) filter.write(chunk);
+      }
+      filter.close();
+    };
+    filter.onerror = () => { try { filter.disconnect(); } catch (_) { /* already closed */ } };
+  } catch (_) { /* never break the page load */ }
+}
+// ---- Tracking-parameter removal (the 'attribution' category) ----
+// Strips link-tracking parameters such as fbclid, gclid and utm_* from page addresses before the page loads.
+const TRACKING_PARAMS = new Set([
+  'fbclid', 'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'msclkid', 'yclid', 'igshid', 'mc_eid', 'mc_cid', '_hsenc', '_hsmi',
+  'mkt_tok', 'ttclid', 'twclid', 'li_fat_id', 'oly_enc_id', 'oly_anon_id', 'vero_id', 'ef_id', '_openstat', 'rb_clickid', 'irclickid'
+]);
+function isTrackingParam(name) {
+  let key = name;
+  try { key = decodeURIComponent(name); } catch (_) { /* keep raw */ }
+  key = key.toLowerCase();
+  return TRACKING_PARAMS.has(key) || key.startsWith('utm_');
+}
+function cleanTrackingUrl(details) {
+  try {
+    if ((details.type !== 'main_frame' && details.type !== 'sub_frame') || (details.method && details.method !== 'GET')) return '';
+    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    if (cfg.categories.attribution === false) return '';
+    const parsed = new URL(details.url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (!parsed.search || parsed.search.length < 4) return '';
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (isProtectedHost(host) || cfg.allow.some((domain) => hostMatches(host, domain))) return '';
+    const kept = [];
+    let removed = 0;
+    for (const part of parsed.search.slice(1).split('&')) {
+      if (part === '') continue;
+      const eq = part.indexOf('=');
+      const name = eq < 0 ? part : part.slice(0, eq);
+      if (isTrackingParam(name)) removed += 1; else kept.push(part);
+    }
+    if (removed === 0) return '';
+    parsed.search = kept.length ? '?' + kept.join('&') : '';
+    return parsed.toString();
+  } catch (_) { return ''; }
+}
+// ---- Stand-in scripts ----
+// Some pages break when a blocked script is simply missing (they call googletag, ga or dataLayer without checking).
+// For a few well-known scripts the blocked request is answered with a harmless GhostLeaf stand-in instead.
+const STAND_INS = [
+  { host: /(^|\.)(googletagservices\.com|doubleclick\.net)$/, path: /\/gpt\.js$/, file: 'googletag.js' },
+  { host: /./, path: /\/adsbygoogle\.js$/, file: 'adsbygoogle.js' },
+  { host: /(^|\.)google-analytics\.com$/, path: /\/(?:analytics|ga)\.js$/, file: 'analytics.js' },
+  { host: /(^|\.)googletagmanager\.com$/, path: /\/(?:gtm|gtag\/js)/, file: 'gtm.js' },
+  { host: /(^|\.)imasdk\.googleapis\.com$/, path: /\/ima3(?:_debug)?\.js$/, file: 'ima3.js' },
+  { host: /./, path: /\/(?:ads?|adframe|adsbox|adblock|advert|advertisement|show_ads|pagead)\.js$/, file: 'bait.js' }
+];
+function standInFor(details, category) {
+  try {
+    if (details.type !== 'script' || !category || category === 'custom' || category === 'adult' || category === 'local') return '';
+    if (typeof browser.runtime.getURL !== 'function') return '';
+    const parsed = new URL(details.url);
+    for (const entry of STAND_INS) {
+      if (entry.host.test(parsed.hostname.toLowerCase()) && entry.path.test(parsed.pathname.toLowerCase())) return browser.runtime.getURL('resources/' + entry.file);
+    }
+  } catch (_) { /* fall back to blocking */ }
+  return '';
+}
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.type === 'main_frame') { blockCounts.delete(details.tabId); probeSeen.delete(details.tabId); }
+    const cleaned = cleanTrackingUrl(details);
+    if (cleaned) return { redirectUrl: cleaned };
     const category = isLocalRequest(details.url) ? 'local' : blockCategoryFor(details);
     noteProbe(details, category);
-    if (!category) return {};
+    if (!category) {
+      if (isYoutubePlayerData(details)) {
+        const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+        const host = hostOfUrl(details.url);
+        if (cfg.categories.advertising && !cfg.allow.some((domain) => hostMatches(host, domain))) rewriteYoutubePlayerData(details);
+      }
+      return {};
+    }
     if (details.type !== 'main_frame') bump(details.tabId, category);
+    const standIn = standInFor(details, category);
+    if (standIn) return { redirectUrl: standIn };
     return { cancel: true };
   },
   { urls: ['<all_urls>'] },
@@ -2003,6 +2738,11 @@ class Core(private val act: FragmentActivity) {
             "stop" -> Reply.ui(r) { tabs.stop(id, c.s("tabId")); null }
             "pin" -> Reply.ui(r) { tabs.pin(id, c.s("tabId"), c.b("pinned", true)); null }
             "hide" -> Reply.ui(r) { tabs.deactivateIdentity(id); null }
+            "exitFullscreen" -> Reply.ui(r) { tabs.exitFullscreen(id, c.s("tabId")); null }
+            "sharePage" -> Reply.ui(r) { tabs.sharePage(id, c.s("tabId")); null }
+            "homeShortcut" -> Reply.ui(r) { tabs.homeShortcut(id, c.s("tabId")); null }
+            "savePdf" -> Reply.ui(r) { tabs.savePdf(id, c.s("tabId")); null }
+            "pageZoom" -> Reply.ui(r) { tabs.setPageZoom(c.n("percent") ?: 100); null }
             else -> r.notImplemented()
         }
     }
@@ -2028,7 +2768,7 @@ class Core(private val act: FragmentActivity) {
             "removeReadingItem" -> Reply.io(r) { db.removeReadingItem(ids.open(id), (c.argument<Number>("rowId") ?: 0).toLong()); null }
             "history" -> Reply.io(r) { jsonToList(db.listHistory(ids.open(id), c.n("limit") ?: 200)) }
             "clearHistory" -> Reply.io(r) { db.clearHistory(ids.open(id)); null }
-            "reader", "report", "probe", "rules" -> Io.ui {
+            "reader", "report", "probe", "rules", "rulesUpdate" -> Io.ui {
                 try {
                     tabs.askPage(id, c.s("tabId"), c.method) { res ->
                         if (res == null || res.isEmpty()) Reply.fail(r, "NO_PAGE_SCRIPT", "The page could not be inspected") else Reply.ok(r, res)
@@ -3394,6 +4134,48 @@ class MainActivity : FlutterFragmentActivity() {
     }
     private var pendingUrl: String? = null
     private var permCallback: ((Boolean) -> Unit)? = null
+    private var fileCallback: ((List<Uri>) -> Unit)? = null
+    /** Set by the tab code while a page video is full screen, so leaving the app can start picture-in-picture. */
+    @Volatile var videoFullscreen = false
+    /** Opens Android's file chooser for a web page's file input. Calls [done] with the chosen files, or an empty list. */
+    fun pickFiles(mimes: Array<String>, multiple: Boolean, done: (List<Uri>) -> Unit) {
+        if (fileCallback != null) { done(emptyList()); return }
+        fileCallback = done
+        val intent = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = if (mimes.size == 1) mimes[0] else "*/*"
+        if (mimes.size > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes)
+        if (multiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Choose file"), REQ_FILE)
+        } catch (e: Exception) {
+            fileCallback = null
+            done(emptyList())
+        }
+    }
+    private var pdfStream: java.io.InputStream? = null
+    /** Asks where to save a PDF made from the current page, then writes it there. */
+    fun savePdf(stream: java.io.InputStream, name: String) {
+        if (pdfStream != null) { try { stream.close() } catch (e: Exception) { }; return }
+        pdfStream = stream
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "application/pdf"
+        intent.putExtra(Intent.EXTRA_TITLE, name)
+        try {
+            startActivityForResult(intent, REQ_PDF)
+        } catch (e: Exception) {
+            try { stream.close() } catch (_: Exception) { }
+            pdfStream = null
+        }
+    }
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (videoFullscreen && android.os.Build.VERSION.SDK_INT >= 26) {
+            try {
+                enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(16, 9)).build())
+            } catch (e: Exception) { /* picture-in-picture not available */ }
+        }
+    }
     /** Extracts an http(s) link from a VIEW or SEND intent; anything else is ignored. */
     private fun urlFrom(i: Intent?): String? {
         if (i == null) return null
@@ -3556,6 +4338,32 @@ class MainActivity : FlutterFragmentActivity() {
     }
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_PDF) {
+            val stream = pdfStream
+            pdfStream = null
+            val uri = data?.data
+            if (stream == null) return
+            if (resultCode != RESULT_OK || uri == null) { try { stream.close() } catch (e: Exception) { }; return }
+            worker.execute {
+                val ok = try {
+                    contentResolver.openOutputStream(uri, "w")?.use { out -> stream.use { it.copyTo(out) } } != null
+                } catch (e: Exception) { false }
+                runOnUiThread { android.widget.Toast.makeText(this, if (ok) "PDF saved" else "Could not save the PDF", android.widget.Toast.LENGTH_SHORT).show() }
+            }
+            return
+        }
+        if (requestCode == REQ_FILE) {
+            val cb = fileCallback
+            fileCallback = null
+            val picked = ArrayList<Uri>()
+            if (resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                if (clip != null) for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { picked.add(it) }
+                else data.data?.let { picked.add(it) }
+            }
+            cb?.invoke(picked)
+            return
+        }
         if (requestCode != REQ_EXPORT) {
             super.onActivityResult(requestCode, resultCode, data)
             return
@@ -3588,6 +4396,8 @@ class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val REQ_EXPORT = 7101
         private const val REQ_PERM = 7102
+        private const val REQ_FILE = 7103
+        private const val REQ_PDF = 7104
     }
 }
 GHOSTLEAF_EOF
@@ -3639,6 +4449,7 @@ import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.util.UUID
@@ -3663,8 +4474,11 @@ class TabRecord(val id: String, val identityId: String) {
     var dirty = false
     /** One exact URL approved by the user after the phishing interstitial; consumed once. */
     var approvedOnceUrl: String? = null
+    var fullscreen = false
+    var lastAppPrompt = 0L
     val waiting = HashMap<String, (Map<String, Any?>) -> Unit>()
 }
+private val APP_LINK_SCHEMES = setOf("upi", "intent", "market", "whatsapp", "tg", "tez", "gpay", "phonepe", "paytmmp", "bhim")
 /**
  * All tabs of all identities. Every public method takes the identity id and checks that the tab really
  * belongs to it and that the identity is unlocked: the Flutter side cannot reach another identity's tab by guessing an id.
@@ -3686,6 +4500,8 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     }
     fun startRuntime() {
         val rt = GeckoHost.get(ctx)
+        val savedZoom = ctx.applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE).all["flutter.pageTextZoom"] as? Long
+        if (savedZoom != null && savedZoom.toInt() != 100) setPageZoom(savedZoom.toInt())
         if (extension != null) return
         rt.webExtensionController.ensureBuiltIn("resource://android/assets/ghostleaf/", "ghostleaf@ghostleaf.app").accept(
             { e ->
@@ -3912,17 +4728,23 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                     launchExternal(request.uri)
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
+                if (scheme in APP_LINK_SCHEMES && !GeckoHost.flag(ctx, "bankingOnlyMode", false)) {
+                    // UPI, app links and intent links: ask first, then hand over to the app that handles them.
+                    openApp(tab, request.uri)
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
                 var ok = scheme == "https" || request.uri == "about:blank" || scheme == "blob"
                 var blockReason = if (scheme == "http") "HTTPS-only mode blocked an insecure HTTP navigation" else "Blocked unsupported navigation scheme"
                 val targetHost = p?.host?.lowercase()?.trimEnd('.') ?: ""
                 val sourceHost = try { Uri.parse(request.triggerUri ?: tab.url).host?.lowercase()?.trimEnd('.') ?: "" } catch (_: Exception) { "" }
                 val approvedOnce = tab.approvedOnceUrl == request.uri
                 if (approvedOnce) tab.approvedOnceUrl = null
+                if (!ok && scheme == "http" && approvedOnce && !p?.host.isNullOrEmpty()) ok = true
                 if (ok && !p?.userInfo.isNullOrEmpty()) {
                     ok = false
                     blockReason = "Blocked a URL containing embedded username or password credentials"
                 }
-                if (ok && targetHost.isNotEmpty() && isPrivateHost(targetHost)) {
+                if (ok && targetHost.isNotEmpty() && isPrivateHost(targetHost) && !request.isDirectNavigation) {
                     ok = false
                     blockReason = "Blocked navigation to a local or private network address"
                 }
@@ -3953,7 +4775,8 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 if (!ok) EventHub.emit("blockedNavigation", mapOf(
                     "identityId" to tab.identityId, "tabId" to tab.id, "scheme" to scheme,
                     "reason" to blockReason, "from" to sourceHost, "to" to targetHost, "url" to request.uri,
-                    "redirect" to (request.isRedirect || (domainLock && automaticCrossSite) || blockReason.startsWith("Potential phishing site")),
+                    "redirect" to (request.isRedirect || (domainLock && automaticCrossSite) || blockReason.startsWith("Potential phishing site") ||
+                        (blockReason.startsWith("HTTPS-only") && (request.hasUserGesture || request.isDirectNavigation))),
                 ))
                 return GeckoResult.fromValue(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
             }
@@ -4009,6 +4832,24 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 builder.show()
                 return result
             }
+            override fun onAlertPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.AlertPrompt) =
+                WebDialogs.alert(activity, tab.url, prompt)
+            override fun onButtonPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.ButtonPrompt) =
+                WebDialogs.button(activity, tab.url, prompt)
+            override fun onTextPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.TextPrompt) =
+                WebDialogs.text(activity, tab.url, prompt)
+            override fun onAuthPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.AuthPrompt) =
+                WebDialogs.auth(activity, tab.url, prompt)
+            override fun onRepostConfirmPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.RepostConfirmPrompt) =
+                WebDialogs.repost(activity, prompt)
+            override fun onDateTimePrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.DateTimePrompt) =
+                WebDialogs.dateTime(activity, prompt)
+            override fun onColorPrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.ColorPrompt) =
+                WebDialogs.colour(activity, prompt)
+            override fun onSharePrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.SharePrompt) =
+                WebDialogs.share(activity, prompt)
+            override fun onFilePrompt(session: GeckoSession, prompt: GeckoSession.PromptDelegate.FilePrompt) =
+                WebDialogs.file(activity, prompt)
         }
         s.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
@@ -4070,6 +4911,11 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             override fun onCloseRequest(session: GeckoSession) {
                 closeTab(tab.identityId, tab.id)
             }
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                tab.fullscreen = fullScreen
+                (activity as? MainActivity)?.videoFullscreen = fullScreen
+                EventHub.emit("fullscreen", mapOf("identityId" to tab.identityId, "tabId" to tab.id, "on" to fullScreen))
+            }
             override fun onCrash(session: GeckoSession) {
                 android.util.Log.e("GhostLeaf", "Gecko content process crashed")
                 CrashDiagnostics.record("gecko_content_process_crash")
@@ -4082,6 +4928,12 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 suspend(tab)
                 EventHub.emit("tabCrashed", mapOf("identityId" to tab.identityId, "tabId" to tab.id))
             }
+        }
+        s.mediaSessionDelegate = object : MediaSession.Delegate {
+            override fun onPlay(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, true) }
+            override fun onPause(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
+            override fun onStop(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
+            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
         }
         s.contentBlockingDelegate = object : ContentBlocking.Delegate {
             override fun onContentBlocked(session: GeckoSession, event: ContentBlocking.BlockEvent) {
@@ -4203,6 +5055,111 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                     }
                 }
                 .setOnCancelListener { answer(false, false) }
+                .show()
+        }
+    }
+    private fun mediaPlaying(tabId: String, playing: Boolean) {
+        if (playing) playingTabs.add(tabId) else playingTabs.remove(tabId)
+        val act = activity ?: return
+        try {
+            val intent = android.content.Intent(act, MediaPlaybackService::class.java)
+            if (playingTabs.isNotEmpty()) act.startForegroundService(intent) else act.stopService(intent)
+        } catch (e: Exception) {
+            android.util.Log.w("GhostLeaf", "Background playback service could not change state: " + e.javaClass.simpleName)
+        }
+    }
+    private val playingTabs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    fun sharePage(identityId: String, tabId: String) {
+        val t = owned(identityId, tabId)
+        val act = activity ?: return
+        val url = safeUrl(t.url)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(android.content.Intent.EXTRA_TEXT, url)
+        if (t.title.isNotBlank()) send.putExtra(android.content.Intent.EXTRA_SUBJECT, t.title)
+        act.startActivity(android.content.Intent.createChooser(send, "Share page"))
+    }
+    fun homeShortcut(identityId: String, tabId: String) {
+        val t = owned(identityId, tabId)
+        val act = activity ?: return
+        val url = safeUrl(t.url)
+        val manager = act.getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (manager == null || !manager.isRequestPinShortcutSupported) {
+            android.widget.Toast.makeText(act, "Your launcher cannot add shortcuts", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val label = (if (t.title.isNotBlank()) t.title else (Uri.parse(url).host ?: "Website")).take(24)
+        val open = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url)).setClass(act, MainActivity::class.java)
+        val info = android.content.pm.ShortcutInfo.Builder(act, "gl-" + UUID.randomUUID())
+            .setShortLabel(label)
+            .setIcon(android.graphics.drawable.Icon.createWithResource(act, act.applicationInfo.icon))
+            .setIntent(open)
+            .build()
+        manager.requestPinShortcut(info, null)
+    }
+    fun savePdf(identityId: String, tabId: String) {
+        val t = owned(identityId, tabId)
+        val main = activity as? MainActivity ?: return
+        val session = t.session ?: return
+        val name = (if (t.title.isNotBlank()) t.title else "page").replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().take(60).ifEmpty { "page" } + ".pdf"
+        session.saveAsPdf().accept(
+            { stream -> if (stream != null) main.savePdf(stream, name) },
+            { _ -> android.widget.Toast.makeText(main, "This page could not be saved as a PDF", android.widget.Toast.LENGTH_SHORT).show() }
+        )
+    }
+    /** Page text size in percent, applied to every tab. */
+    fun setPageZoom(percent: Int) {
+        try { GeckoHost.peek()?.settings?.fontSizeFactor = percent.coerceIn(50, 200) / 100f } catch (e: Exception) { }
+    }
+    fun exitFullscreen(identityId: String, tabId: String) {
+        val t = owned(identityId, tabId)
+        try { t.session?.exitFullScreen() } catch (e: Exception) { }
+        t.fullscreen = false
+        (activity as? MainActivity)?.videoFullscreen = false
+        EventHub.emit("fullscreen", mapOf("identityId" to identityId, "tabId" to tabId, "on" to false))
+    }
+    /** Opens a link that belongs to another app (UPI payments, app deep links, intent links) after the user agrees. */
+    private fun openApp(tab: TabRecord, uri: String) {
+        val act = activity ?: return
+        val now = System.currentTimeMillis()
+        if (now - tab.lastAppPrompt < 3000) return
+        tab.lastAppPrompt = now
+        val scheme = try { Uri.parse(uri).scheme?.lowercase() ?: "" } catch (e: Exception) { "" }
+        var fallback: String? = null
+        val intent: android.content.Intent? = try {
+            if (scheme == "intent") {
+                val parsed = android.content.Intent.parseUri(uri, android.content.Intent.URI_INTENT_SCHEME)
+                fallback = parsed.getStringExtra("browser_fallback_url")
+                parsed.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                parsed.component = null
+                parsed.selector = null
+                parsed
+            } else {
+                android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri)).addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            }
+        } catch (e: Exception) { null }
+        if (intent == null) return
+        val site = try { Uri.parse(tab.url).host ?: "this page" } catch (e: Exception) { "this page" }
+        val what = when (scheme) {
+            "upi", "tez", "gpay", "phonepe", "paytmmp", "bhim" -> "a payment app"
+            "market" -> "the Play Store"
+            "whatsapp" -> "WhatsApp"
+            "tg" -> "Telegram"
+            else -> "another app"
+        }
+        act.runOnUiThread {
+            android.app.AlertDialog.Builder(act)
+                .setTitle("Open $what?")
+                .setMessage("$site wants to open $what on your phone. Only continue if you started this.")
+                .setPositiveButton("Open") { _, _ ->
+                    try {
+                        act.startActivity(intent)
+                    } catch (e: Exception) {
+                        val fb = fallback
+                        if (fb != null && fb.startsWith("https://")) navigate(tab.identityId, tab.id, fb)
+                        else android.widget.Toast.makeText(act, "No app can open this link", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("Cancel", null)
                 .show()
         }
     }
@@ -4450,6 +5407,276 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
 }
 GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Util.kt)"
+cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Prompts.kt <<'GHOSTLEAF_EOF'
+package com.ghostleaf.ghostleaf
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
+import android.content.Intent
+import android.net.Uri
+import android.text.InputType
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoSession.PromptDelegate
+import java.util.Calendar
+
+/**
+ * Native versions of the dialogs a web page can ask for: JavaScript alert/confirm/prompt, sign-in, date and colour
+ * pickers, the share sheet and file upload. Every dialog names the site that asked, and a page that opens several in a
+ * row is muted for a few seconds so it cannot trap the user in a loop.
+ */
+object WebDialogs {
+    private val recent = HashMap<String, ArrayList<Long>>()
+
+    private fun <T> GeckoResult<T>.finish(value: T) {
+        try { complete(value) } catch (e: IllegalStateException) { /* already answered */ }
+    }
+    private fun hostOf(url: String): String = try { Uri.parse(url).host ?: "" } catch (e: Exception) { "" }
+    private fun heading(url: String, what: String): String {
+        val h = hostOf(url)
+        return if (h.isEmpty()) what else "$h $what"
+    }
+    private fun ok(act: Activity?): Boolean = act != null && !act.isFinishing && !act.isDestroyed
+    /** True when this site has already opened three dialogs in the last ten seconds. */
+    private fun flooded(url: String): Boolean {
+        val key = hostOf(url)
+        val now = System.currentTimeMillis()
+        val list = recent.getOrPut(key) { ArrayList() }
+        list.removeAll { now - it > 10000 }
+        if (list.size >= 3) return true
+        list.add(now)
+        if (recent.size > 50) recent.keys.filter { recent[it]?.isEmpty() != false }.forEach { recent.remove(it) }
+        return false
+    }
+
+    fun alert(actOrNull: Activity?, url: String, prompt: PromptDelegate.AlertPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null || flooded(url)) { result.finish(prompt.dismiss()); return result }
+        AlertDialog.Builder(act).setTitle(heading(url, "says")).setMessage(prompt.message ?: "")
+            .setPositiveButton("OK") { _, _ -> result.finish(prompt.dismiss()) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    fun button(actOrNull: Activity?, url: String, prompt: PromptDelegate.ButtonPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null || flooded(url)) { result.finish(prompt.dismiss()); return result }
+        AlertDialog.Builder(act).setTitle(heading(url, "asks")).setMessage(prompt.message ?: "")
+            .setPositiveButton("OK") { _, _ -> result.finish(prompt.confirm(PromptDelegate.ButtonPrompt.Type.POSITIVE)) }
+            .setNegativeButton("Cancel") { _, _ -> result.finish(prompt.confirm(PromptDelegate.ButtonPrompt.Type.NEGATIVE)) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    fun text(actOrNull: Activity?, url: String, prompt: PromptDelegate.TextPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null || flooded(url)) { result.finish(prompt.dismiss()); return result }
+        val input = EditText(act)
+        input.setText(prompt.defaultValue ?: "")
+        input.setSingleLine(true)
+        AlertDialog.Builder(act).setTitle(heading(url, "asks")).setMessage(prompt.message ?: "").setView(input)
+            .setPositiveButton("OK") { _, _ -> result.finish(prompt.confirm(input.text.toString())) }
+            .setNegativeButton("Cancel") { _, _ -> result.finish(prompt.dismiss()) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    /** HTTP sign-in box. The page cannot read what you type; it goes straight to the network layer. */
+    fun auth(actOrNull: Activity?, url: String, prompt: PromptDelegate.AuthPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null) { result.finish(prompt.dismiss()); return result }
+        val options = prompt.authOptions
+        val onlyPassword = (options.flags and PromptDelegate.AuthPrompt.AuthOptions.Flags.ONLY_PASSWORD) != 0
+        val pad = (16 * act.resources.displayMetrics.density).toInt()
+        val box = LinearLayout(act)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(pad, pad / 2, pad, 0)
+        val user = EditText(act)
+        user.hint = "Username"
+        user.setSingleLine(true)
+        user.inputType = InputType.TYPE_CLASS_TEXT
+        user.setText(options.username ?: "")
+        val pass = EditText(act)
+        pass.hint = "Password"
+        pass.setSingleLine(true)
+        pass.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        pass.setText(options.password ?: "")
+        if (!onlyPassword) box.addView(user, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(pass, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val where = hostOf(options.uri ?: url)
+        val insecure = (options.uri ?: url).startsWith("http://", true)
+        val message = (prompt.message ?: "") + (if (insecure) "\n\nThis connection is not encrypted. The password could be seen by others on the network." else "")
+        AlertDialog.Builder(act).setTitle(if (where.isEmpty()) "Sign in" else "Sign in to $where").setMessage(message).setView(box)
+            .setPositiveButton("Sign in") { _, _ ->
+                if (onlyPassword) result.finish(prompt.confirm(pass.text.toString()))
+                else result.finish(prompt.confirm(user.text.toString(), pass.text.toString()))
+            }
+            .setNegativeButton("Cancel") { _, _ -> result.finish(prompt.dismiss()) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    fun repost(actOrNull: Activity?, prompt: PromptDelegate.RepostConfirmPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null) { result.finish(prompt.dismiss()); return result }
+        AlertDialog.Builder(act).setTitle("Resend form data?")
+            .setMessage("To show this page again, the form you sent has to be sent again. This may repeat an action such as a payment or a post.")
+            .setPositiveButton("Resend") { _, _ -> result.finish(prompt.confirm(AllowOrDeny.ALLOW)) }
+            .setNegativeButton("Cancel") { _, _ -> result.finish(prompt.confirm(AllowOrDeny.DENY)) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    private fun parts(value: String?, regex: String): List<Int>? {
+        if (value.isNullOrEmpty()) return null
+        val m = Regex(regex).find(value) ?: return null
+        return m.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
+    }
+
+    fun dateTime(actOrNull: Activity?, prompt: PromptDelegate.DateTimePrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null) { result.finish(prompt.dismiss()); return result }
+        val now = Calendar.getInstance()
+        val d = parts(prompt.defaultValue, "(\\d{4})-(\\d{2})(?:-(\\d{2}))?")
+        val t = parts(prompt.defaultValue, "(?:T|^)(\\d{2}):(\\d{2})")
+        var year = d?.getOrNull(0) ?: now.get(Calendar.YEAR)
+        var month = (d?.getOrNull(1) ?: (now.get(Calendar.MONTH) + 1)) - 1
+        var day = d?.getOrNull(2) ?: now.get(Calendar.DAY_OF_MONTH)
+        val hour = t?.getOrNull(0) ?: now.get(Calendar.HOUR_OF_DAY)
+        val minute = t?.getOrNull(1) ?: now.get(Calendar.MINUTE)
+        fun two(n: Int) = String.format("%02d", n)
+        fun pickTime(prefix: String) {
+            val dialog = TimePickerDialog(act, { _, h, m -> result.finish(prompt.confirm(prefix + two(h) + ":" + two(m))) }, hour, minute, true)
+            dialog.setOnCancelListener { result.finish(prompt.dismiss()) }
+            dialog.show()
+        }
+        fun pickDate(then: (String) -> Unit) {
+            val dialog = DatePickerDialog(act, { _, y, m, dd -> then(String.format("%04d-%02d-%02d", y, m + 1, dd)) }, year, month, day)
+            val min = parts(prompt.minValue, "(\\d{4})-(\\d{2})-(\\d{2})")
+            val max = parts(prompt.maxValue, "(\\d{4})-(\\d{2})-(\\d{2})")
+            try {
+                if (min != null && min.size == 3) dialog.datePicker.minDate = Calendar.getInstance().apply { clear(); set(min[0], min[1] - 1, min[2]) }.timeInMillis
+                if (max != null && max.size == 3) dialog.datePicker.maxDate = Calendar.getInstance().apply { clear(); set(max[0], max[1] - 1, max[2]) }.timeInMillis
+            } catch (e: Exception) { /* ignore bad limits */ }
+            dialog.setOnCancelListener { result.finish(prompt.dismiss()) }
+            dialog.show()
+        }
+        when (prompt.type) {
+            PromptDelegate.DateTimePrompt.Type.DATE -> pickDate { result.finish(prompt.confirm(it)) }
+            PromptDelegate.DateTimePrompt.Type.MONTH -> pickDate { result.finish(prompt.confirm(it.substring(0, 7))) }
+            PromptDelegate.DateTimePrompt.Type.TIME -> pickTime("")
+            PromptDelegate.DateTimePrompt.Type.DATETIME_LOCAL -> pickDate { date -> pickTime(date + "T") }
+            else -> result.finish(prompt.dismiss())
+        }
+        return result
+    }
+
+    private val colours = listOf(
+        "Black" to "#000000", "White" to "#ffffff", "Red" to "#e53935", "Orange" to "#fb8c00", "Yellow" to "#fdd835",
+        "Green" to "#43a047", "Teal" to "#00897b", "Blue" to "#1e88e5", "Purple" to "#8e24aa", "Pink" to "#d81b60", "Grey" to "#757575"
+    )
+    fun colour(actOrNull: Activity?, prompt: PromptDelegate.ColorPrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null) { result.finish(prompt.dismiss()); return result }
+        AlertDialog.Builder(act).setTitle("Choose a colour")
+            .setItems(colours.map { it.first as CharSequence }.toTypedArray()) { _, which -> result.finish(prompt.confirm(colours[which].second)) }
+            .setOnCancelListener { result.finish(prompt.dismiss()) }
+            .show()
+        return result
+    }
+
+    /** The web Share API: hands the text or link to Android's own share sheet. */
+    fun share(actOrNull: Activity?, prompt: PromptDelegate.SharePrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val act = actOrNull?.takeIf { ok(it) }
+        if (act == null) { result.finish(prompt.dismiss()); return result }
+        try {
+            val body = listOfNotNull(prompt.text, prompt.uri).filter { it.isNotBlank() }.joinToString("\n")
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, body)
+            if (!prompt.title.isNullOrBlank()) send.putExtra(Intent.EXTRA_SUBJECT, prompt.title)
+            act.startActivity(Intent.createChooser(send, null))
+            result.finish(prompt.confirm(PromptDelegate.SharePrompt.Result.SUCCESS))
+        } catch (e: Exception) {
+            result.finish(prompt.confirm(PromptDelegate.SharePrompt.Result.FAILURE))
+        }
+        return result
+    }
+
+    /** File upload: opens Android's file chooser and hands the chosen files to the page. */
+    fun file(actOrNull: Activity?, prompt: PromptDelegate.FilePrompt): GeckoResult<PromptDelegate.PromptResponse> {
+        val result = GeckoResult<PromptDelegate.PromptResponse>()
+        val main = actOrNull as? MainActivity
+        if (main == null || !ok(main)) { result.finish(prompt.dismiss()); return result }
+        val multiple = prompt.type == PromptDelegate.FilePrompt.Type.MULTIPLE
+        val mimes = (prompt.mimeTypes ?: emptyArray<String>()).filter { it.contains("/") }.toTypedArray()
+        main.pickFiles(mimes, multiple) { uris ->
+            if (uris.isEmpty()) result.finish(prompt.dismiss())
+            else if (multiple) result.finish(prompt.confirm(main, uris.toTypedArray()))
+            else result.finish(prompt.confirm(main, uris[0]))
+        }
+        return result
+    }
+}
+GHOSTLEAF_EOF
+cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/MediaPlaybackService.kt <<'GHOSTLEAF_EOF'
+package com.ghostleaf.ghostleaf
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+
+/**
+ * Keeps GhostLeaf alive while a page is playing audio or video and the app is in the background.
+ * The notification never shows the page title or address.
+ */
+class MediaPlaybackService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("media", "Media playback", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val note = Notification.Builder(this, "media")
+            .setContentTitle("GhostLeaf")
+            .setContentText("Playing media")
+            .setSmallIcon(applicationInfo.icon)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(4711, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            else startForeground(4711, note)
+        } catch (e: Exception) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+}
+GHOSTLEAF_EOF
 cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Util.kt <<'GHOSTLEAF_EOF'
 package com.ghostleaf.ghostleaf
 import android.os.Handler
@@ -6456,6 +7683,11 @@ class GeckoApi {
   static Future<void> stop(String identityId, String tabId) => _call(_tabs, 'stop', {'identityId': identityId, 'tabId': tabId});
   static Future<void> pinTab(String identityId, String tabId, bool pinned) =>
       _call(_tabs, 'pin', {'identityId': identityId, 'tabId': tabId, 'pinned': pinned});
+  static Future<void> sharePage(String identityId, String tabId) => _call(_tabs, 'sharePage', {'identityId': identityId, 'tabId': tabId});
+  static Future<void> homeShortcut(String identityId, String tabId) => _call(_tabs, 'homeShortcut', {'identityId': identityId, 'tabId': tabId});
+  static Future<void> savePdf(String identityId, String tabId) => _call(_tabs, 'savePdf', {'identityId': identityId, 'tabId': tabId});
+  static Future<void> setPageZoom(String identityId, int percent) => _call(_tabs, 'pageZoom', {'identityId': identityId, 'percent': percent});
+  static Future<void> exitFullscreen(String identityId, String tabId) => _call(_tabs, 'exitFullscreen', {'identityId': identityId, 'tabId': tabId});
   static Future<void> hideIdentity(String identityId) => _call(_tabs, 'hide', {'identityId': identityId});
   static Future<List<Map<Object?, Object?>>> bookmarks(String identityId) async => _rows(await _call(_browser, 'bookmarks', {'identityId': identityId}));
   static Future<void> addBookmark(String identityId, String url, String title) =>
@@ -6474,6 +7706,7 @@ class GeckoApi {
   }
   static Future<Map<Object?, Object?>> probe(String identityId, String tabId) => pageTool(identityId, tabId, 'probe');
   static Future<Map<Object?, Object?>> rules(String identityId, String tabId) => pageTool(identityId, tabId, 'rules');
+  static Future<Map<Object?, Object?>> updateRules(String identityId, String tabId) => pageTool(identityId, tabId, 'rulesUpdate');
   static Future<bool> forgetRule(String identityId, String tabId, String site) async {
     final d = await _call(_browser, 'rulesRemove', {'identityId': identityId, 'tabId': tabId, 'site': site});
     return d is Map && d['ok'] == true;
@@ -6549,6 +7782,7 @@ class IdentityController extends ChangeNotifier {
   bool credential = false;
   final ValueNotifier<Map<Object?, Object?>?> downloadOffer = ValueNotifier<Map<Object?, Object?>?>(null);
   final ValueNotifier<String?> incomingUrl = ValueNotifier<String?>(null);
+  final ValueNotifier<bool> fullscreen = ValueNotifier<bool>(false);
   final ValueNotifier<Map<Object?, Object?>?> redirectWarning = ValueNotifier<Map<Object?, Object?>?>(null);
   final ValueNotifier<String?> securityWarning = ValueNotifier<String?>(null);
   final ValueNotifier<String?> toast = ValueNotifier<String?>(null);
@@ -6770,15 +8004,19 @@ class IdentityController extends ChangeNotifier {
       case 'blocked':
         stats.bump(blocked: 1);
         break;
+      case 'fullscreen':
+        if ((e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) fullscreen.value = e['on'] == true;
+        break;
       case 'securityDegraded':
         securityWarning.value = (e['message'] ?? 'A security component did not start').toString();
         break;
       case 'blockedNavigation':
         stats.bump(blocked: 1);
         final reason = (e['reason'] ?? '').toString();
-        final confirmable = reason.contains('Domain Lock') || reason.startsWith('Potential phishing site');
+        final httpOnly = reason.startsWith('HTTPS-only');
+        final confirmable = reason.contains('Domain Lock') || reason.startsWith('Potential phishing site') || httpOnly;
         if (e['redirect'] == true && confirmable &&
-            (e['url'] ?? '').toString().startsWith('https://') &&
+            ((e['url'] ?? '').toString().startsWith('https://') || (httpOnly && (e['url'] ?? '').toString().startsWith('http://'))) &&
             (e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) {
           redirectWarning.value = Map<Object?, Object?>.from(e);
         } else {
@@ -6829,6 +8067,7 @@ class IdentityController extends ChangeNotifier {
     downloadOffer.dispose();
     incomingUrl.dispose();
     redirectWarning.dispose();
+    fullscreen.dispose();
     securityWarning.dispose();
     toast.dispose();
     super.dispose();
@@ -7104,6 +8343,8 @@ class AppSettings extends ChangeNotifier {
   Future<void> setSafeBrowsing(bool v) => _set('safeBrowsing', v);
   bool get androidAutofill => _p.getBool('androidAutofill') ?? true;
   Future<void> setAndroidAutofill(bool v) => _set('androidAutofill', v);
+  int get pageTextZoom => (_p.getInt('pageTextZoom') ?? 100).clamp(50, 200).toInt();
+  Future<void> setPageTextZoom(int v) => _set('pageTextZoom', v.clamp(50, 200));
   bool get allowAutoplay => _p.getBool('allowAutoplay') ?? true;
   Future<void> setAllowAutoplay(bool v) => _set('allowAutoplay', v);
   bool get domainLockEnabled => _p.getBool('domainLockEnabled') ?? true;
@@ -7300,6 +8541,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _c.downloadOffer.addListener(_onOffer);
     _c.incomingUrl.addListener(_onIncomingUrl);
     _c.redirectWarning.addListener(_onRedirectWarning);
+    _c.fullscreen.addListener(_onFullscreen);
     _c.securityWarning.addListener(_onSecurityWarning);
     _c.toast.addListener(_onToast);
     unawaited(_boot());
@@ -7312,6 +8554,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _c.downloadOffer.removeListener(_onOffer);
     _c.incomingUrl.removeListener(_onIncomingUrl);
     _c.redirectWarning.removeListener(_onRedirectWarning);
+    _c.fullscreen.removeListener(_onFullscreen);
     _c.securityWarning.removeListener(_onSecurityWarning);
     _c.toast.removeListener(_onToast);
     _c.dispose();
@@ -7406,6 +8649,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   void _onSecurityWarning() {
     if (mounted) setState(() {});
   }
+  void _onFullscreen() {
+    final on = _c.fullscreen.value;
+    unawaited(SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge));
+    if (mounted) setState(() {});
+  }
   bool _redirectDialogOpen = false;
   void _onRedirectWarning() {
     final warning = _c.redirectWarning.value;
@@ -7422,19 +8670,22 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     final to = (warning['to'] ?? Uri.tryParse(destination)?.host ?? 'unknown site').toString();
     final reason = (warning['reason'] ?? '').toString();
     final phishing = reason.startsWith('Potential phishing site');
-    if (identityId.isEmpty || tabId.isEmpty || destination.isEmpty || !destination.startsWith('https://')) return;
+    final httpOnly = reason.startsWith('HTTPS-only');
+    if (identityId.isEmpty || tabId.isEmpty || destination.isEmpty || !(destination.startsWith('https://') || (httpOnly && destination.startsWith('http://')))) return;
     final choice = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
           backgroundColor: const Color(0xFF111827),
           icon: const Icon(Icons.shield_outlined, color: Color(0xFFFBBF24), size: 34),
-          title: Text(phishing ? 'Potential phishing site blocked' : 'Redirect stopped by Domain Lock',
+          title: Text(phishing ? 'Potential phishing site blocked' : httpOnly ? 'This site is not encrypted' : 'Redirect stopped by Domain Lock',
               style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
           content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(phishing
                 ? 'GhostLeaf detected warning signs in this website address. The page was stopped before it could load.'
-                : 'This page tried to move you to a different website automatically.',
+                : httpOnly
+                    ? 'This address uses plain http. Anything you type or send on it can be read by others on the network.'
+                    : 'This page tried to move you to a different website automatically.',
                 style: const TextStyle(color: Color(0xFFE5E7EB))),
             if (phishing) ...[
               const SizedBox(height: 10),
@@ -7450,18 +8701,20 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             const SizedBox(height: 12),
             Text(phishing
                 ? 'Proceed once allows only this exact URL one time. GhostLeaf will check later navigations again.'
+                : httpOnly
+                ? 'Proceed once opens only this page over http. Do not enter passwords or card details on it.'
                 : 'Open once approves only this destination navigation. Domain Lock stays enabled for later redirects.',
                 style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 12)),
           ]),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay here', style: TextStyle(color: Color(0xFFE5E7EB)))),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(phishing ? 'Proceed once' : 'Open once')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(phishing || httpOnly ? 'Proceed once' : 'Open once')),
           ],
         ),
     );
     if (choice == true && mounted && _c.activeId == identityId && _c.selectedTabId == tabId) {
       try {
-        if (phishing) {
+        if (phishing || httpOnly) {
           await GeckoApi.approveNavigationOnce(identityId, tabId, destination);
         } else {
           await GeckoApi.navigate(identityId, tabId, destination);
@@ -7514,6 +8767,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ('find', Icons.search, 'Find in page'),
       ('desktop', Icons.desktop_windows_outlined, 'Toggle desktop site'),
       ('copyLink', Icons.link, 'Copy page link'),
+      ('share', Icons.share_outlined, 'Share page'),
+      ('textSize', Icons.format_size, 'Page text size'),
+      ('pdf', Icons.picture_as_pdf_outlined, 'Save as PDF'),
+      ('homeShortcut', Icons.add_to_home_screen, 'Add to Home screen'),
       ('report', Icons.shield_outlined, 'Site privacy report'),
       ('probe', Icons.radar, 'Probe and rules'),
       ('security', Icons.security, 'Security centre'),
@@ -7747,6 +9004,51 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     } on NativeFailure catch (e) {
       _toast(e.toString());
     }
+  }
+  Future<void> _tabCommand(Future<void> Function(String, String) action) async {
+    final id = _c.activeId;
+    final tab = _c.selected;
+    if (id == null || tab == null || tab.url.isEmpty) return _toast('Open a webpage first');
+    try {
+      await action(id, tab.id);
+    } on NativeFailure catch (e) {
+      _toast(e.toString());
+    }
+  }
+  Future<void> _pageTextSize() async {
+    final id = _c.activeId;
+    if (id == null) return;
+    var value = _s.pageTextZoom.toDouble();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('Page text size'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('${value.round()}%', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+            Slider(
+              value: value, min: 50, max: 200, divisions: 15, label: '${value.round()}%',
+              onChanged: (v) => setLocal(() => value = v),
+              onChangeEnd: (v) {
+                unawaited(_s.setPageTextZoom(v.round()));
+                unawaited(GeckoApi.setPageZoom(id, v.round()).then((_) {}, onError: (Object _) {}));
+              },
+            ),
+          ]),
+          actions: [
+            TextButton(
+              onPressed: () {
+                setLocal(() => value = 100);
+                unawaited(_s.setPageTextZoom(100));
+                unawaited(GeckoApi.setPageZoom(id, 100).then((_) {}, onError: (Object _) {}));
+              },
+              child: const Text('Reset'),
+            ),
+            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Done')),
+          ],
+        ),
+      ),
+    );
   }
   Future<void> _copyPageLink() async {
     final url = _c.selected?.url ?? '';
@@ -8051,6 +9353,14 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _toggleDesktopSite();
       case 'copyLink':
         return _copyPageLink();
+      case 'share':
+        return _tabCommand(GeckoApi.sharePage);
+      case 'pdf':
+        return _tabCommand(GeckoApi.savePdf);
+      case 'homeShortcut':
+        return _tabCommand(GeckoApi.homeShortcut);
+      case 'textSize':
+        return _pageTextSize();
       case 'report':
         return _report();
       case 'probe':
@@ -8193,6 +9503,16 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         final a = _c.active;
         final t = _c.selected;
         final verdict = t == null ? ThreatVerdict.clean : ThreatHeuristics.assess(t.host);
+        if (_c.fullscreen.value && a != null && t != null) {
+          return PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (didPop) return;
+              unawaited(GeckoApi.exitFullscreen(a.id, t.id));
+            },
+            child: Scaffold(backgroundColor: Colors.black, body: _body(a, t)),
+          );
+        }
         return PopScope(
           canPop: false,
           onPopInvokedWithResult: (didPop, _) {
@@ -8931,6 +10251,11 @@ class _ProbeRulesScreenState extends State<ProbeRulesScreen> {
   int _threshold = 3;
   bool _loading = true;
   String? _error;
+  String _version = '';
+  String _source = 'bundled';
+  bool _updatesEnabled = false;
+  bool _updating = false;
+  String _updateNote = '';
 
   @override
   void initState() {
@@ -8954,6 +10279,7 @@ class _ProbeRulesScreenState extends State<ProbeRulesScreen> {
         _items = items is List ? <Map<Object?, Object?>>[for (final e in items) if (e is Map) Map<Object?, Object?>.from(e)] : const <Map<Object?, Object?>>[];
         _rules = list is List ? <String>[for (final e in list) e.toString()] : const <String>[];
         _threshold = (probe['threshold'] as num?)?.toInt() ?? 3;
+        _applyVersion(rules);
         _loading = false;
       });
     } on NativeFailure {
@@ -8961,6 +10287,38 @@ class _ProbeRulesScreenState extends State<ProbeRulesScreen> {
     } catch (e) {
       if (mounted) setState(() { _loading = false; _error = e.toString(); });
     }
+  }
+
+  void _applyVersion(Map<Object?, Object?> rules) {
+    _version = rules['version']?.toString() ?? '';
+    _source = rules['source']?.toString() ?? 'bundled';
+    _updatesEnabled = rules['updatesEnabled'] == true;
+    switch (rules['update']?.toString()) {
+      case 'updated': _updateNote = 'Rules updated.'; break;
+      case 'current': _updateNote = 'Rules are up to date.'; break;
+      case 'rejected': _updateNote = 'An update was rejected (${rules['updateMessage'] ?? 'not trusted'}). Keeping the current rules.'; break;
+      case 'failed': _updateNote = 'Could not check for updates. Keeping the current rules.'; break;
+      case 'disabled': _updateNote = 'Updates are not set up in this build.'; break;
+      default: break;
+    }
+  }
+
+  String get _versionLabel {
+    if (_version.length != 14) return 'Blocking rules: built in';
+    final d = '${_version.substring(0, 4)}-${_version.substring(4, 6)}-${_version.substring(6, 8)}';
+    return 'Blocking rules: $d (${_source == 'updated' ? 'updated' : 'built in'})';
+  }
+
+  Future<void> _checkUpdates() async {
+    if (_updating) return;
+    setState(() { _updating = true; _updateNote = 'Checking...'; });
+    try {
+      final r = await GeckoApi.updateRules(widget.identityId, widget.tabId);
+      if (mounted) setState(() => _applyVersion(r));
+    } catch (_) {
+      if (mounted) setState(() => _updateNote = 'Could not reach the blocker on this page.');
+    }
+    if (mounted) setState(() => _updating = false);
   }
 
   Future<void> _forget(String site) async {
@@ -9021,12 +10379,37 @@ class _ProbeRulesScreenState extends State<ProbeRulesScreen> {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Widget _versionCard() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(_versionLabel, style: const TextStyle(fontSize: 13)),
+                if (_updateNote.isNotEmpty) Text(_updateNote, style: const TextStyle(fontSize: 12, color: Colors.white60)),
+              ],
+            ),
+          ),
+          if (_updatesEnabled)
+            OutlinedButton(onPressed: _updating ? null : () => unawaited(_checkUpdates()), child: Text(_updating ? 'Checking' : 'Check for updates')),
+        ],
+      ),
+    );
+  }
+
   Widget _rulesTab() {
     if (_rules.isEmpty) {
-      return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('No learned rules yet. Browse normally and trackers that follow you across sites will appear here.', textAlign: TextAlign.center)));
+      return ListView(children: [
+        _versionCard(),
+        const Padding(padding: EdgeInsets.all(24), child: Text('No learned rules yet. Browse normally and trackers that follow you across sites will appear here.', textAlign: TextAlign.center)),
+      ]);
     }
     return ListView(
       children: [
+        _versionCard(),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: Text('${_rules.length} blocking rules. Headers, comments and metadata are not included. Remove a rule if a site stops working; it will not be learned again.',
@@ -9862,12 +11245,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ListTile(
             leading: Icon(Icons.article_outlined, color: kGreen),
             title: Text('Filter rules'),
-            subtitle: Text('All blocking rules are written by GhostLeaf and bundled in the app. No third-party filter lists are used or downloaded.'),
+            subtitle: Text('All blocking rules are GhostLeaf’s own. No third-party filter lists are used. When updates are set up, the app checks about twice a day for newer rules signed by the GhostLeaf project; anything that fails the signature check is ignored. You can check by hand under Probe and rules.'),
           ),
           ListTile(
             leading: Icon(Icons.extension, color: kGreen),
             title: Text('Third-party extensions'),
             subtitle: Text('Not supported. Only GhostLeaf’s own page-tools and ad-blocker extension is installed.'),
+          ),
+          ListTile(
+            leading: Icon(Icons.gavel, color: kGreen),
+            title: Text('Licences'),
+            subtitle: Text('GhostLeaf terms and open-source notices (GeckoView, Flutter and packages).'),
+            onTap: () => showLicensePage(
+              context: context,
+              applicationName: 'GhostLeaf',
+              applicationLegalese: 'Copyright (c) 2026 Vijay Kumar. All rights reserved. '
+                  'GhostLeaf uses GeckoView, which is licensed under the Mozilla Public License 2.0 (source: https://github.com/mozilla-firefox/firefox). '
+                  'Other open-source components are listed below with their own licences.',
+            ),
           ),
           ListTile(
             leading: Icon(Icons.warning_amber_rounded, color: kGreen),
