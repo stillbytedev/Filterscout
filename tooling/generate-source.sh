@@ -113,6 +113,50 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
     }
   } catch (e) { /* playback keeps working with the default codec choice */ }
 })();
+// Pop-up and pop-under control: a page may open a window only right after a real tap, once per tap, and not from an invisible full-page overlay.
+(function () {
+  try {
+    var w = window.wrappedJSObject;
+    if (!w || typeof exportFunction !== 'function' || window.top !== window) return;
+    var lastTarget = null;
+    var lastOpen = 0;
+    var tap = function (ev) { lastTarget = ev.target; };
+    window.addEventListener('pointerdown', tap, true);
+    window.addEventListener('click', tap, true);
+    var realOpen = w.open;
+    w.open = exportFunction(function (url, name, features) {
+      var now = Date.now();
+      var active = false;
+      try { active = !!(navigator.userActivation && navigator.userActivation.isActive); } catch (e1) { active = true; }
+      var bad = !active || (now - lastOpen < 1500);
+      if (!bad && lastTarget && lastTarget.nodeType === 1) {
+        var t = lastTarget;
+        var link = t.closest ? t.closest('a,button,input,select,summary,label,[role="button"],[role="link"]') : null;
+        var r = t.getBoundingClientRect ? t.getBoundingClientRect() : null;
+        var big = !link && r && r.width * r.height > 0.5 * window.innerWidth * window.innerHeight;
+        var bare = t === document.body || t === document.documentElement;
+        var target = '';
+        try { target = new URL(String(url || ''), location.href).hostname; } catch (e2) { target = ''; }
+        if ((big || bare) && target && target !== location.hostname) bad = true;
+      }
+      if (bad) return null;
+      lastOpen = now;
+      return realOpen.call(w, url, name, features);
+    }, w);
+  } catch (e) { /* the browser's own pop-up handling still applies */ }
+})();
+// Stand-ins for the flags anti-adblock scripts look at.
+(function () {
+  try {
+    var w = window.wrappedJSObject;
+    if (!w) return;
+    var host = (location.hostname || '').toLowerCase();
+    if (/(^|\.)(youtube|google|github|microsoft|apple)\./.test(host)) return;
+    ['canRunAds', 'canShowAds', 'adsEnabled', 'adblockEnabled'].forEach(function (k) {
+      try { if (!(k in w)) { Object.defineProperty(w, k, { value: k !== 'adblockEnabled', writable: true, configurable: true }); } } catch (e1) { /* page owns it */ }
+    });
+  } catch (e) { /* flags stay unset */ }
+})();
 (function () {
   'use strict';
   var port = null;
@@ -129,7 +173,14 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
   var GENERIC_ADS = [
     'ins.adsbygoogle', '.adsbygoogle', '[id^="google_ads_iframe"]', '[id^="div-gpt-ad"]', 'iframe[id^="aswift_"]',
     'iframe[src*="googlesyndication.com"]', 'iframe[src*="doubleclick.net"]', '[data-ad-slot]',
-    '[id^="taboola-"]', '.OUTBRAIN', '[id^="outbrain"]'
+    '[id^="taboola-"]', '.OUTBRAIN', '[id^="outbrain"]',
+    '.ad-banner', '.ad-container', '.ad-wrapper', '.ad-slot', '.ad-unit', '.adunit', '.advert', '.advertisement', '.ads-container',
+    '.ad-box', '.sponsored-ad', '[id^="ad-container"]', '[id^="ad_slot"]', '[data-ad-unit]', '[data-google-query-id]',
+    '[class*="ad-placeholder"]', 'ins[data-ad-client]', 'iframe[src*="adserver"]', 'iframe[src*="/ads/"]', '.taboola', '[id*="taboola"]',
+    '[class*="outbrain"]', '.mgid', '[id^="mgid"]', '[data-widget-id^="mgid"]', 'div[id^="yandex_rtb"]', '.revcontent', '[id^="rcjsload"]',
+    'amp-ad', 'amp-embed[type="taboola"]', '.dfp-ad', '.gpt-ad', '.google-auto-placed', 'iframe[id^="google_ads"]',
+    'a[href*="doubleclick.net/click"]', 'a[href*="googleadservices.com"]', '[class*="sponsored-content"]', '[class*="native-ad"]',
+    '[aria-label="Advertisement"]', '[aria-label="advertisement"]', '[data-testid="ad"]', '[data-ad-placeholder]'
   ];
   // Site-specific ad containers. Keys match the hostname and every subdomain of it.
   var SITE_ADS = {
@@ -1004,6 +1055,534 @@ bbc.com,bbc.co.uk##.bbccom_advert
 ||trafficstars.com^$third-party
 ||realsrv.com^$third-party
 ||a-ads.com^$third-party
+! ---------- Third-party ad, tracking and pop-under networks (expanded list, written for GhostLeaf) ----------
+||2mdn.net^$third-party
+||2o7.net^$third-party
+||ad-maven.com^$third-party
+||adbrite.com^$third-party
+||adbureau.net^$third-party
+||adcentriconline.com^$third-party
+||addthisedge.com^$third-party
+||adengage.com^$third-party
+||adfarm1.adition.com^$third-party
+||adform.net^$third-party
+||adgear.com^$third-party
+||adgebra.in^$third-party
+||adhese.com^$third-party
+||adingo.jp^$third-party
+||adjug.com^$third-party
+||adjuggler.com^$third-party
+||adlegend.com^$third-party
+||adlooxtracking.com^$third-party
+||admanmedia.com^$third-party
+||admarvel.com^$third-party
+||admaven.com^$third-party
+||admedo.com^$third-party
+||admeld.com^$third-party
+||admeta.com^$third-party
+||admitad.com^$third-party
+||admob.com^$third-party
+||adnetworkperformance.com^$third-party
+||adobedtm.com^$third-party
+||adobetarget.com^$third-party
+||adocean.pl^$third-party
+||adotmob.com^$third-party
+||adpone.com^$third-party
+||adpushup.com^$third-party
+||adpushup.io^$third-party
+||adreactor.com^$third-party
+||adriver.ru^$third-party
+||adroll.com^$third-party
+||adrta.com^$third-party
+||ads-api.tiktok.com^$third-party
+||ads.colombiaonline.com^$third-party
+||ads.linkedin.com^$third-party
+||ads.pinterest.com^$third-party
+||ads.reddit.com^$third-party
+||ads.tiktok.com^$third-party
+||adscale.de^$third-party
+||adscience.nl^$third-party
+||adsco.re^$third-party
+||adsense.com^$third-party
+||adserver.com^$third-party
+||adservice.google.com^$third-party
+||adservinginternational.com^$third-party
+||adsmobi.in^$third-party
+||adsmoloco.com^$third-party
+||adsnative.com^$third-party
+||adsonar.com^$third-party
+||adspeed.net^$third-party
+||adspyglass.com^$third-party
+||adsrvmedia.net^$third-party
+||adsrvr.org^$third-party
+||adsterra.net^$third-party
+||adsymptotic.com^$third-party
+||adtech.de^$third-party
+||adtechus.com^$third-party
+||adtelligent.com^$third-party
+||adthrive.com^$third-party
+||adtiger.de^$third-party
+||adtng.com^$third-party
+||adtoma.com^$third-party
+||adtrue.com^$third-party
+||aduptech.com^$third-party
+||adv-adserver.com^$third-party
+||advertising.com^$third-party
+||advertserve.com^$third-party
+||adview.com^$third-party
+||advombat.ru^$third-party
+||adx1.com^$third-party
+||adxadserv.com^$third-party
+||adxpansion.com^$third-party
+||adxxx.com^$third-party
+||adzerk.net^$third-party
+||adzmedia.com^$third-party
+||agkn.com^$third-party
+||aiv-delivery.net^$third-party
+||akamaihd-ads.net^$third-party
+||alb.reddit.com^$third-party
+||alexametrics.com^$third-party
+||an.facebook.com^$third-party
+||analytics.tiktok.com^$third-party
+||aniview.com^$third-party
+||anyclip.com^$third-party
+||apester.com^$third-party
+||applovin.com^$third-party
+||appnexus.com^$third-party
+||appsflyer.com^$third-party
+||apptimize.com^$third-party
+||atdmt.com^$third-party
+||atemda.com^$third-party
+||audienceinsights.net^$third-party
+||audiencerepublic.com^$third-party
+||avocet.io^$third-party
+||axonix.com^$third-party
+||ayads.co^$third-party
+||bannerflow.com^$third-party
+||basebanner.com^$third-party
+||bat.bing.com^$third-party
+||beachfront.com^$third-party
+||bebi.com^$third-party
+||bidgear.com^$third-party
+||bidswitch.net^$third-party
+||bidtheatre.com^$third-party
+||bidvertiser.com^$third-party
+||bidvol.com^$third-party
+||bing-ads.com^$third-party
+||bkrtx.com^$third-party
+||blismedia.com^$third-party
+||blueconic.net^$third-party
+||bluekai.com^$third-party
+||bluelithium.com^$third-party
+||bmmetrix.com^$third-party
+||bnmla.com^$third-party
+||brealtime.com^$third-party
+||brightcove-ads.com^$third-party
+||brightroll.com^$third-party
+||btrll.com^$third-party
+||bttrack.com^$third-party
+||business-api.tiktok.com^$third-party
+||buysellads.com^$third-party
+||buzzadnetwork.com^$third-party
+||c3metrics.com^$third-party
+||carbonads.net^$third-party
+||casalemedia.com^$third-party
+||cdn.carbonads.com^$third-party
+||chartbeat.com^$third-party
+||chartbeat.net^$third-party
+||checkm8.com^$third-party
+||chitika.net^$third-party
+||cint.com^$third-party
+||clickadilla.com^$third-party
+||clickaine.com^$third-party
+||clickbooth.com^$third-party
+||clickcease.com^$third-party
+||clickdimensions.com^$third-party
+||clickequations.net^$third-party
+||clicksor.com^$third-party
+||clicktale.net^$third-party
+||clickyab.com^$third-party
+||clkmon.com^$third-party
+||cmcore.com^$third-party
+||cnnx.io^$third-party
+||cognitivlabs.com^$third-party
+||coinzilla.com^$third-party
+||colombiaonline.com^$third-party
+||colossusssp.com^$third-party
+||comscore.com^$third-party
+||connextra.com^$third-party
+||contentabc.com^$third-party
+||contentad.net^$third-party
+||contextweb.com^$third-party
+||converge-digital.com^$third-party
+||conversantmedia.com^$third-party
+||convertro.com^$third-party
+||copacast.net^$third-party
+||cpmstar.com^$third-party
+||cpx.to^$third-party
+||crispadvertising.com^$third-party
+||criteo.com^$third-party
+||criteo.net^$third-party
+||crowdgravity.com^$third-party
+||crwdcntrl.net^$third-party
+||ct.pinterest.com^$third-party
+||ctnsnet.com^$third-party
+||cxense.com^$third-party
+||cybba.com^$third-party
+||dable.io^$third-party
+||dashboardad.net^$third-party
+||dataxu.net^$third-party
+||datonics.com^$third-party
+||dc-storm.com^$third-party
+||deepintent.com^$third-party
+||demdex.net^$third-party
+||dianomi.com^$third-party
+||digiseg.net^$third-party
+||directrev.com^$third-party
+||display.ad^$third-party
+||disqusads.com^$third-party
+||districtm.io^$third-party
+||dmpcloud.net^$third-party
+||dotomi.com^$third-party
+||doubleclick.net^$third-party
+||doubleverify.com^$third-party
+||dpm.demdex.net^$third-party
+||dsply.com^$third-party
+||e-planning.net^$third-party
+||eas.co.jp^$third-party
+||easyads.bg^$third-party
+||ebz.io^$third-party
+||effectivemeasure.net^$third-party
+||emxdgt.com^$third-party
+||engagebdr.com^$third-party
+||enlnks.com^$third-party
+||eqads.com^$third-party
+||ero-advertising.com^$third-party
+||etargetnet.com^$third-party
+||evadav.com^$third-party
+||events.reddit.com^$third-party
+||everesttech.net^$third-party
+||exelator.com^$third-party
+||exoclick.net^$third-party
+||exosrv.com^$third-party
+||exponential.com^$third-party
+||eyeota.net^$third-party
+||eyereturn.com^$third-party
+||eyeviewdigital.com^$third-party
+||ezoic.net^$third-party
+||facebook-hardware-ads.com^$third-party
+||fastclick.net^$third-party
+||feedbackify.com^$third-party
+||fidelity-media.com^$third-party
+||flashtalking.com^$third-party
+||flite.com^$third-party
+||flurry.com^$third-party
+||fout.jp^$third-party
+||fqtag.com^$third-party
+||freewheel.tv^$third-party
+||fwmrm.net^$third-party
+||galaksion.com^$third-party
+||gemius.pl^$third-party
+||geniee.co.jp^$third-party
+||geoedge.be^$third-party
+||getclicky.com^$third-party
+||glance.inmobi.com^$third-party
+||glbimg-ads.com^$third-party
+||globalwebindex.net^$third-party
+||go-mpulse.net^$third-party
+||googleadservices.com^$third-party
+||googlesyndication.com^$third-party
+||googletagservices.com^$third-party
+||gravitec.net^$third-party
+||groundtruth.com^$third-party
+||gumgum.com^$third-party
+||h12-media.com^$third-party
+||hellobar.com^$third-party
+||hilltopads.com^$third-party
+||hs-analytics.net^$third-party
+||hsadspixel.net^$third-party
+||i-mobile.co.jp^$third-party
+||iasds01.com^$third-party
+||ib.adnxs.com^$third-party
+||id5-sync.com^$third-party
+||igodigital.com^$third-party
+||imedia.cz^$third-party
+||imonomy.com^$third-party
+||imrworldwide.com^$third-party
+||inmobi-ads.com^$third-party
+||inmobi.com^$third-party
+||innovid.com^$third-party
+||insightexpressai.com^$third-party
+||inskinad.com^$third-party
+||instinctiveads.com^$third-party
+||intentiq.com^$third-party
+||interclick.com^$third-party
+||intergi.com^$third-party
+||intermarkets.net^$third-party
+||iponweb.net^$third-party
+||ipredictive.com^$third-party
+||iqm.com^$third-party
+||iteratehq.com^$third-party
+||ixiaa.com^$third-party
+||izooto.com^$third-party
+||jivox.com^$third-party
+||jsrdn.com^$third-party
+||juicyads.com^$third-party
+||justpremium.com^$third-party
+||justuno.com^$third-party
+||kargo.com^$third-party
+||kiosked.com^$third-party
+||kissmetrics.com^$third-party
+||komli.com^$third-party
+||krxd.net^$third-party
+||lijit.com^$third-party
+||linkconnector.com^$third-party
+||linksynergy.com^$third-party
+||liveintent.com^$third-party
+||liveramp.com^$third-party
+||lkqd.net^$third-party
+||lockerdome.com^$third-party
+||log.byteoversea.com^$third-party
+||loopme.com^$third-party
+||lotame.com^$third-party
+||lqm.io^$third-party
+||lucidpress-ads.com^$third-party
+||luminate.com^$third-party
+||m6r.eu^$third-party
+||madsone.com^$third-party
+||magnetmail.net^$third-party
+||marchex.com^$third-party
+||marinsm.com^$third-party
+||maxymiser.net^$third-party
+||mediaiqdigital.com^$third-party
+||mediamath.com^$third-party
+||medianet.ad^$third-party
+||mediavine.com^$third-party
+||mediavoice.com^$third-party
+||mgid.com^$third-party
+||mmstat.com^$third-party
+||moatads.com^$third-party
+||moatpixel.com^$third-party
+||mobfox.com^$third-party
+||mondiad.com^$third-party
+||monetag.com^$third-party
+||mookie1.com^$third-party
+||mopub.com^$third-party
+||mxpnl.com^$third-party
+||myvisualiq.net^$third-party
+||nativeroll.tv^$third-party
+||navdmp.com^$third-party
+||nend.net^$third-party
+||neustar.biz^$third-party
+||nexac.com^$third-party
+||notix.io^$third-party
+||nr-data.net^$third-party
+||nuggad.net^$third-party
+||oadz.com^$third-party
+||ofapi.link^$third-party
+||omnitagjs.com^$third-party
+||omniture.com^$third-party
+||omtrdc.net^$third-party
+||onaudience.com^$third-party
+||onclicksuper.com^$third-party
+||onetag-sys.com^$third-party
+||onscroll.com^$third-party
+||opentracker.net^$third-party
+||openx.com^$third-party
+||openx.net^$third-party
+||orbsrv.com^$third-party
+||outbrain.com^$third-party
+||outbrainimg.com^$third-party
+||owneriq.net^$third-party
+||ozoneproject.com^$third-party
+||pagead2.googlesyndication.com^$third-party
+||pagefair.com^$third-party
+||parsely.com^$third-party
+||partner.googleadservices.com^$third-party
+||pemsrv.com^$third-party
+||permutive.com^$third-party
+||petametrics.com^$third-party
+||pixel-config.reddit.com^$third-party
+||pixel.ad^$third-party
+||pixel.quantserve.com^$third-party
+||pixfuture.com^$third-party
+||plista.com^$third-party
+||polldaddy-ads.com^$third-party
+||popads.net^$third-party
+||popcash.net^$third-party
+||postrelease.com^$third-party
+||powerlinks.com^$third-party
+||pro-market.net^$third-party
+||programmatictrade.com^$third-party
+||prreklama.com^$third-party
+||pswec.com^$third-party
+||pubfuture.com^$third-party
+||pubmatic.com^$third-party
+||pubmine.com^$third-party
+||pubnation.com^$third-party
+||pulsepoint.com^$third-party
+||purch.com^$third-party
+||pushalert.co^$third-party
+||pushcrew.com^$third-party
+||pushengage.com^$third-party
+||pushground.com^$third-party
+||pushhub.net^$third-party
+||pushnami.com^$third-party
+||pushpushgo.com^$third-party
+||pushwoosh-ads.com^$third-party
+||px.ads.linkedin.com^$third-party
+||quantcast.com^$third-party
+||quantcount.com^$third-party
+||quantserve.com^$third-party
+||quora-ads.com^$third-party
+||rapidzer.com^$third-party
+||rayjump.com^$third-party
+||reachlocal.com^$third-party
+||realytics.io^$third-party
+||reklamport.com^$third-party
+||reklamstore.com^$third-party
+||relevant-digital.com^$third-party
+||resonate.com^$third-party
+||revcontent.com^$third-party
+||revjet.com^$third-party
+||rfihub.com^$third-party
+||richaudience.com^$third-party
+||richpush.co^$third-party
+||rlcdn.com^$third-party
+||rmtag.com^$third-party
+||rnengage.com^$third-party
+||rocketfuel.com^$third-party
+||rollerads.com^$third-party
+||rtbhouse.com^$third-party
+||rtmark.net^$third-party
+||rubiconproject.com^$third-party
+||rundsp.com^$third-party
+||sail-horizon.com^$third-party
+||salesforceliveagent-ads.com^$third-party
+||sas-ads.com^$third-party
+||scorecardresearch.com^$third-party
+||semasio.net^$third-party
+||serving-sys.com^$third-party
+||sharethrough.com^$third-party
+||shinystat.com^$third-party
+||simpli.fi^$third-party
+||sitemeter.com^$third-party
+||sitescout.com^$third-party
+||sizmek.com^$third-party
+||skimlinks.com^$third-party
+||skimresources.com^$third-party
+||smaato.net^$third-party
+||smadex.com^$third-party
+||smartadserver.com^$third-party
+||smartclip.net^$third-party
+||smetrics.com^$third-party
+||snigelweb.com^$third-party
+||sonobi.com^$third-party
+||sovrn.com^$third-party
+||sovrnadvisors.com^$third-party
+||spotx.tv^$third-party
+||spotxchange.com^$third-party
+||springserve.com^$third-party
+||sstats.adobe.com^$third-party
+||stackadapt.com^$third-party
+||steelhousemedia.com^$third-party
+||stickyadstv.com^$third-party
+||storygize.net^$third-party
+||subscribers.com^$third-party
+||sumome.com^$third-party
+||supersonicads.com^$third-party
+||syndication.exoclick.com^$third-party
+||taboola.com^$third-party
+||taboolasyndication.com^$third-party
+||tag4arm.com^$third-party
+||tapad.com^$third-party
+||tapjoy.com^$third-party
+||tapjoyads.com^$third-party
+||tapsense.com^$third-party
+||teads.tv^$third-party
+||tealiumiq.com^$third-party
+||tidaltv.com^$third-party
+||tiqcdn.com^$third-party
+||tns-counter.ru^$third-party
+||toboads.com^$third-party
+||tpc.googlesyndication.com^$third-party
+||tr.snapchat.com^$third-party
+||tracemyip.org^$third-party
+||tradedoubler.com^$third-party
+||tradetracker.net^$third-party
+||trafficfactory.biz^$third-party
+||trafficforce.com^$third-party
+||trafficmanager-ads.net^$third-party
+||trafmag.com^$third-party
+||tremorhub.com^$third-party
+||tribalfusion.com^$third-party
+||triplelift.com^$third-party
+||tru.am^$third-party
+||truepush-ads.com^$third-party
+||truoptik.com^$third-party
+||trustx.org^$third-party
+||turn.com^$third-party
+||tvpixel.com^$third-party
+||tynt.com^$third-party
+||tyroo.com^$third-party
+||ubembed.com^$third-party
+||undertone.com^$third-party
+||unrulymedia.com^$third-party
+||upsellit.com^$third-party
+||urbanairship-ads.com^$third-party
+||valueclick.com^$third-party
+||vdopia.com^$third-party
+||vertamedia.com^$third-party
+||vibrantmedia.com^$third-party
+||vidcrunch.com^$third-party
+||videoplaza.tv^$third-party
+||vidoomy.com^$third-party
+||viglink.com^$third-party
+||vindicosuite.com^$third-party
+||virtualmeasures.com^$third-party
+||visualwebsiteoptimizer.com^$third-party
+||vizu.com^$third-party
+||vrtcal.com^$third-party
+||vserv.mobi^$third-party
+||vservdsp.com^$third-party
+||vungle.com^$third-party
+||w55c.net^$third-party
+||weborama.com^$third-party
+||weborama.fr^$third-party
+||webpushr.com^$third-party
+||webtrends.com^$third-party
+||webtrendslive.com^$third-party
+||wedolook.com^$third-party
+||whitepages-ads.com^$third-party
+||widespace.com^$third-party
+||wigetmedia.com^$third-party
+||wishabi.com^$third-party
+||wunderloop.net^$third-party
+||xad.com^$third-party
+||xaxis.com^$third-party
+||xg4ken.com^$third-party
+||xiti.com^$third-party
+||yandexadexchange.net^$third-party
+||yieldbird.com^$third-party
+||yieldlab.net^$third-party
+||yieldmo.com^$third-party
+||yieldoptimizer.com^$third-party
+||yimg-ads.com^$third-party
+||yldbt.com^$third-party
+||yospace-ads.com^$third-party
+||yume.com^$third-party
+||zedo.com^$third-party
+||zedoads.com^$third-party
+||zemanta.com^$third-party
+||zeotap.com^$third-party
+||zerads.com^$third-party
+||zergnet.com^$third-party
+||zeropark.com^$third-party
+||zeta-ads.com^$third-party
+||ziffdavis-ads.com^$third-party
+||zqtk.net^$third-party
+||zucks.net^$third-party
+||zypmedia.com^$third-party
 GHOSTLEAF_EOF
 cat > tooling/ghostleaf-adult.txt <<'GHOSTLEAF_EOF'
 ! GhostLeaf adult-site block list (starter list, one domain per line, subdomains included automatically).
@@ -1788,6 +2367,10 @@ const PATH_RULES = [
   { category: 'advertising', re: /\/(?:pagead|adserver|adserv|adframe|ad-server|adsbygoogle|googleads|show_ads|pubads|prebid|bidrequest|adsystem|banner_ads)(?:[\/._?-]|$)/ },
   { category: 'advertising', re: /\/(?:ads|advert|adverts)\/(?:show|serve|display|banner|js|iframe)(?:[\/._?-]|$)/ },
   { category: 'advertising', re: /\/gpt\/pubads|\/(?:ads|adx)\.js(?:\?|$)/ },
+  { category: 'advertising', re: /\/(?:adview|adclick|adframe|adimg|adbanner|ad_banner|adtag|adtech|adunit|admanager|adsense|adserve|adsdelivery|adblock-?detect|adx_?[a-z]*|advertisement|advertising)(?:[\/._?-]|$)/ },
+  { category: 'advertising', re: /\/delivery\/(?:ag|ck|afr|ajs|spc|fc|lg)\.php|\/openx\/|\/www\/delivery\/|\/textlink-ads|\/(?:sponsored|promoted)[-_]?(?:content|links|posts|ads)\// },
+  { category: 'advertising', re: /\/(?:prebid|header-?bidding|hb)[-_.a-z0-9]*\.js(?:\?|$)|\/(?:vast|vpaid|vmap)(?:[\/._?-]|$)|[?&](?:ad_type|adunit|ad_slot|adslot|placement_id)=/ },
+  { category: 'analytics', re: /\/(?:pixel|beacon|collect|track|tracking|tracker|trk)\.(?:gif|js|php)(?:\?|$)|\/(?:collect|g\/collect|j\/collect)(?:\?v=|\?tid=)/ },
   { category: 'analytics', re: /\/(?:__utm\.gif|fbevents\.js|ga\.js|analytics\.js|gtag\/js|piwik\.js|matomo\.js|hotjar-[0-9]+\.js)(?:\?|$)/ },
   { category: 'social', host: /(?:^|\.)facebook\.com$/, re: /^\/tr\/?(?:\?|$)/ }
 ];
@@ -2035,7 +2618,43 @@ function noteProbe(details, category) {
     if (!entry.host) entry.host = host;
     if (entry.types.size < 8) entry.types.add(details.type);
     if (category) entry.blocked = category;
+    else learnBySignal(details, host, site, siteOf(originHost));
   } catch (_) { /* probe is informational only */ }
+}
+// Behaviour signals: a third party that looks like an ad or tracking service and shows up on several sites is learned
+// even when it sets no cookie. Strong signals (an ad/tracker name in the host or path) need 2 sites, weak ones 3.
+const SIG_STRONG_HOST = /(?:^|[.-])(?:ads?|adserver|adsrv|adx|adtech|adnet|track(?:er|ing)?|pixel|beacon|impression|telemetry|syndication|banners?|promo|sponsor(?:ed)?|bidder|prebid|rtb|dsp|ssp)[0-9]*(?:[.-]|$)/;
+const SIG_STRONG_PATH = /(?:^|\/)(?:ads?|adserver|adframe|adview|impression|usersync|cookiesync|cm\/sync|pixel|beacon|trk|track(?:ing)?|collect|bid|rtb)(?:[\/._?-]|$)/;
+const SIG_WEAK_PATH = /(?:^|\/)(?:sync|match|events?|log|stats?|metrics?|telemetry|ping|hit|view|click|redirect)(?:[\/._?-]|$)/;
+const signalSeen = new Map();
+function learnBySignal(details, host, site, originSite) {
+  try {
+    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    if (!cfg.categories.learned) return;
+    if (LEARN_EXEMPT.has(site) || isProtectedHost(host) || learnedSites.has(site) || forgottenSites.has(site)) return;
+    if (cfg.allow.some((domain) => hostMatches(host, domain))) return;
+    if (!LEARN_BLOCK_TYPES.has(details.type)) return;
+    let parsed;
+    try { parsed = new URL(details.url); } catch (_) { return; }
+    const path = parsed.pathname.toLowerCase();
+    const strong = SIG_STRONG_HOST.test(host) || SIG_STRONG_PATH.test(path);
+    let weak = details.type === 'ping' || details.type === 'beacon' || (SIG_WEAK_PATH.test(path) && parsed.search.length > 40);
+    if (!weak && details.type === 'image' && /\.(?:gif|png|jpg|webp)$|^[^.]*$/.test(path) && parsed.search.length >= 80) weak = true;
+    if (!strong && !weak) return;
+    let seen = signalSeen.get(site);
+    if (!seen) {
+      if (signalSeen.size >= 5000) signalSeen.delete(signalSeen.keys().next().value);
+      seen = { sites: new Set(), strong: false };
+      signalSeen.set(site, seen);
+    }
+    if (seen.sites.size < LEARN_MAX_SITES) seen.sites.add(originSite);
+    if (strong) seen.strong = true;
+    if (seen.sites.size >= (seen.strong ? 2 : 3)) {
+      learnedSites.add(site);
+      signalSeen.delete(site);
+      persistLearned();
+    }
+  } catch (_) { /* learning must never break a request */ }
 }
 // A tracker is learned when a third party sets cookies on LEARN_THRESHOLD different sites.
 // Only the learned tracker names are stored; the sites you visited are kept in memory and dropped when the browser closes.
