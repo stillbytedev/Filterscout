@@ -9960,7 +9960,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     final cur = _s.siteSetting(tab.host);
     var desktop = cur != null && cur['d'] == true;
     var custom = cur != null && cur['z'] is num;
-    var zoom = custom ? (cur!['z'] as num).toDouble() : _s.pageTextZoom.toDouble();
+    var zoom = custom ? (cur['z'] as num).toDouble() : _s.pageTextZoom.toDouble();
     final res = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -10253,11 +10253,6 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     final url = SecurityShield.normalizeUserInput(input, engine: _s.searchEngine, searxBase: _s.searxBase);
     if (mounted) setState(() => _showHome = false);
     await _c.navigateFromHome(url);
-  }
-  void _focusSearch() {
-    if (mounted) setState(() => _showHome = true);
-    _urlFocus.requestFocus();
-    _urlCtl.selection = TextSelection(baseOffset: 0, extentOffset: _urlCtl.text.length);
   }
   Future<void> _showMoreSheet() => _showActionSheet('More', const [
         ('newTab', Icons.add_box_outlined, 'New tab'),
