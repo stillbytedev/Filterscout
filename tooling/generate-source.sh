@@ -41,6 +41,14 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
         android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="true">
         <service android:name=".MediaPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+        <activity android:name=".QrScanActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/NormalTheme" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -83,6 +91,28 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
 GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/assets/ghostleaf/content.js)"
 cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
+// YouTube: prefer H.264/AAC streams. They save as plain MP4 and are easy on the battery. (No 1440p/4K, which phones rarely show anyway.)
+(function () {
+  try {
+    if (!/(^|\.)youtube\.com$/.test(location.hostname)) return;
+    var w = window.wrappedJSObject;
+    if (!w || typeof exportFunction !== 'function') return;
+    if (w.MediaSource && w.MediaSource.isTypeSupported) {
+      var origIts = w.MediaSource.isTypeSupported;
+      w.MediaSource.isTypeSupported = exportFunction(function (t) {
+        if (/vp0?9|av01/i.test(String(t))) return false;
+        return origIts.call(w.MediaSource, t);
+      }, w);
+    }
+    if (w.HTMLMediaElement && w.HTMLMediaElement.prototype && w.HTMLMediaElement.prototype.canPlayType) {
+      var origCpt = w.HTMLMediaElement.prototype.canPlayType;
+      w.HTMLMediaElement.prototype.canPlayType = exportFunction(function (t) {
+        if (/vp0?9|av01/i.test(String(t))) return '';
+        return origCpt.call(this, t);
+      }, w);
+    }
+  } catch (e) { /* playback keeps working with the default codec choice */ }
+})();
 (function () {
   'use strict';
   var port = null;
@@ -257,6 +287,25 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
   }
   try {
     port = browser.runtime.connectNative('ghostleaf');
+    // Tells the app when this page plays sound or video, so the tab stays awake in the background.
+    var mediaState = false;
+    function reportMedia() {
+      var any = false;
+      try {
+        var els = document.querySelectorAll('video,audio');
+        for (var q = 0; q < els.length; q++) {
+          var m = els[q];
+          if (!m.paused && !m.ended && m.readyState > 2 && !m.muted && m.volume > 0) { any = true; break; }
+        }
+      } catch (e) { any = false; }
+      if (any !== mediaState) {
+        mediaState = any;
+        try { port.postMessage({ cmd: 'media', v: any }); } catch (e) { /* port closed */ }
+      }
+    }
+    ['play', 'playing', 'pause', 'ended', 'emptied', 'volumechange'].forEach(function (name) {
+      document.addEventListener(name, function () { setTimeout(reportMedia, 80); }, true);
+    });
     // Tells the app whether a touch starts inside an inner scroller (YouTube description, chat boxes, modals)
     // so that pulling down there scrolls that box instead of refreshing the whole page.
     window.addEventListener('touchstart', function (ev) {
@@ -299,7 +348,16 @@ cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
       }
       else if (m.cmd === 'ytFormats') {
         try {
-          browser.runtime.sendMessage({ cmd: 'ghostleaf-yt-formats', videoId: m.videoId }).then(function (r) {
+          var pageInfo = { cmd: 'ghostleaf-yt-formats', videoId: m.videoId, duration: 0, title: document.title || '' };
+          try { var vel = document.querySelector('video'); if (vel && isFinite(vel.duration)) pageInfo.duration = vel.duration; } catch (e1) { /* no player */ }
+          try {
+            var ipr = window.wrappedJSObject && window.wrappedJSObject.ytInitialPlayerResponse;
+            if (ipr && ipr.videoDetails && ipr.videoDetails.videoId === m.videoId && ipr.streamingData) {
+              pageInfo.sd = JSON.parse(JSON.stringify(ipr.streamingData));
+              pageInfo.vd = JSON.parse(JSON.stringify(ipr.videoDetails));
+            }
+          } catch (e2) { /* page data not readable */ }
+          browser.runtime.sendMessage(pageInfo).then(function (r) {
             var out = r && typeof r === 'object' ? r : { error: 'No answer' };
             out.rid = m.rid;
             port.postMessage(out);
@@ -1128,6 +1186,15 @@ cat > android/app/src/main/assets/ghostleaf/manifest.json <<'GHOSTLEAF_EOF'
 }
 GHOSTLEAF_EOF
 mkdir -p android/app/src/main/assets/ghostleaf/resources
+cat > android/app/src/main/assets/ghostleaf/resources/blocked.html <<'GHOSTLEAF_EOF'
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blocked</title>
+<style>html,body{height:100%;margin:0;background:#0f1412;color:#9aa8a1;font:15px system-ui,sans-serif}
+body{display:flex;align-items:center;justify-content:center;text-align:center}p{margin:6px 0}b{color:#cfe3d8}</style></head>
+<body><div><p><b>Blocked by GhostLeaf</b></p><p id="h"></p></div>
+<script>try{var v=decodeURIComponent(location.hash.slice(1)).split('|');document.getElementById('h').textContent=v[0]+(v[1]?' ('+v[1]+')':'');}catch(e){}</script>
+</body></html>
+GHOSTLEAF_EOF
 cat > android/app/src/main/assets/ghostleaf/resources/googletag.js <<'GHOSTLEAF_EOF'
 // GhostLeaf stand-in for Google Publisher Tag. Pages that expect googletag to exist keep working;
 // no ad is ever requested or shown.
@@ -1540,7 +1607,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return Promise.resolve({ ok: true });
   }
   if (message.cmd === 'ghostleaf-stats') return Promise.resolve(statsFor(sender.tab.id));
-  if (message.cmd === 'ghostleaf-yt-formats') return ytFormats(message.videoId);
+  if (message.cmd === 'ghostleaf-yt-formats') return ytFormats(message.videoId, sender.tab.id, message);
   if (message.cmd === 'ghostleaf-probe') return Promise.resolve(probeReport(sender.tab.id));
   if (message.cmd === 'ghostleaf-rules') return Promise.resolve(rulesReport());
   if (message.cmd === 'ghostleaf-rules-update') return checkForUpdate().then(() => rulesReport());
@@ -1606,30 +1673,91 @@ function ytPickFormats(sd) {
   }
   return out;
 }
-async function ytFormats(videoId) {
+// ---- Stream sniffing (what download managers do): remember the stream links the page's own player asks for ----
+const ytSniffed = new Map();
+const YT_ITAG_HEIGHT = { 160: 144, 133: 240, 134: 360, 135: 480, 136: 720, 298: 720, 137: 1080, 299: 1080, 264: 1440, 138: 2160 };
+if (browser.webRequest && browser.webRequest.onBeforeRequest) {
+  browser.webRequest.onBeforeRequest.addListener((d) => {
+    try {
+      if (!Number.isInteger(d.tabId) || d.tabId < 0) return;
+      const u = new URL(d.url);
+      if (u.pathname !== '/videoplayback') return;
+      const itag = parseInt(u.searchParams.get('itag'), 10);
+      const mime = u.searchParams.get('mime') || '';
+      if (!itag || !/^(video|audio)\//.test(mime)) return;
+      ['range', 'rn', 'rbuf', 'alr'].forEach((k) => u.searchParams.delete(k));
+      let m = ytSniffed.get(d.tabId);
+      if (!m) { m = new Map(); ytSniffed.set(d.tabId, m); }
+      m.set(itag, { url: u.toString(), mime: mime, clen: parseInt(u.searchParams.get('clen'), 10) || 0, dur: parseFloat(u.searchParams.get('dur')) || 0, t: Date.now() });
+      if (m.size > 40) { m.delete(m.keys().next().value); }
+    } catch (e) { /* not a stream request */ }
+  }, { urls: ['https://*.googlevideo.com/*'] });
+  if (browser.tabs && browser.tabs.onRemoved) { browser.tabs.onRemoved.addListener((id) => { ytSniffed.delete(id); }); }
+}
+function ytFromSniffed(tabId, duration) {
+  const m = ytSniffed.get(tabId);
+  if (!m) { return []; }
+  const rows = Array.from(m.entries()).map((e) => Object.assign({ itag: e[0] }, e[1])).filter((r) => r.clen > 0 && (!duration || !r.dur || Math.abs(r.dur - duration) < 3));
+  rows.sort((a, b) => b.t - a.t);
+  const audio = rows.find((r) => /^audio\/mp4/.test(r.mime));
+  const out = [];
+  const seen = {};
+  rows.forEach((r) => {
+    if (!/^video\/mp4/.test(r.mime)) { return; }
+    const h = YT_ITAG_HEIGHT[r.itag] || (r.itag === 22 ? 720 : r.itag === 18 ? 360 : 0);
+    if (!h || seen[h]) { return; }
+    const muxedItag = r.itag === 18 || r.itag === 22;
+    if (!muxedItag && !audio) { return; }
+    seen[h] = true;
+    out.push({ height: h, label: h + 'p', kind: muxedItag ? 'muxed' : 'mux', ext: 'mp4', vurl: r.url, aurl: muxedItag ? '' : audio.url, vsize: r.clen, asize: muxedItag ? 0 : audio.clen, size: r.clen + (muxedItag ? 0 : audio.clen) });
+  });
+  if (audio) { out.push({ height: 0, label: 'Audio only (m4a)', kind: 'audio', ext: 'm4a', vurl: '', aurl: audio.url, vsize: 0, asize: audio.clen, size: audio.clen }); }
+  return out;
+}
+function ytMerge(lists) {
+  const out = [];
+  lists.forEach((list) => list.forEach((f) => { if (!out.some((o) => o.height === f.height && (o.kind === 'audio') === (f.kind === 'audio'))) { out.push(f); } }));
+  const vids = out.filter((f) => f.kind !== 'audio').sort((a, b) => b.height - a.height);
+  return vids.concat(out.filter((f) => f.kind === 'audio'));
+}
+async function ytFormats(videoId, tabId, info) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(String(videoId || ''))) { return { error: 'This is not a YouTube video page' }; }
+  info = info || {};
+  const vd0 = info.vd || {};
+  const title = String(vd0.title || String(info.title || 'video').replace(/ - YouTube$/, '') || 'video');
+  const author = String(vd0.author || '');
+  const seconds = parseInt(vd0.lengthSeconds, 10) || Math.round(info.duration || 0);
+  if (vd0.isLive) { return { error: 'Live streams cannot be downloaded' }; }
+  // 1) what the page's own player was given, 2) what the player is streaming right now
+  const lists = [];
+  try { if (info.sd) { lists.push(ytPickFormats(info.sd)); } } catch (e) { /* unreadable page data */ }
+  lists.push(ytFromSniffed(tabId, info.duration || seconds));
+  let formats = ytMerge(lists);
+  if (formats.length) { return { title: title, author: author, seconds: seconds, formats: formats }; }
+  // 3) last resort: ask YouTube directly
   const body = {
     context: { client: { clientName: 'ANDROID_VR', clientVersion: YT_VERSION, deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12', androidSdkVersion: 32, hl: 'en', gl: 'IN' } },
     videoId: videoId, contentCheckOk: true, racyCheckOk: true,
   };
   let j;
+  const HELP = 'Press play, let the video run for a few seconds, then try again. GhostLeaf saves what the player is streaming.';
   try {
     const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST', credentials: 'omit',
       headers: { 'Content-Type': 'application/json', 'X-YouTube-Client-Name': '28', 'X-YouTube-Client-Version': YT_VERSION, 'X-GL-YT': '1' },
       body: JSON.stringify(body),
     });
-    if (!r.ok) { return { error: 'YouTube answered with error ' + r.status }; }
+    if (!r.ok) { return { error: 'YouTube refused the request (' + r.status + '). ' + HELP }; }
     j = await r.json();
-  } catch (e) { return { error: 'YouTube could not be reached' }; }
+  } catch (e) { return { error: 'YouTube could not be reached. ' + HELP }; }
   const ps = (j && j.playabilityStatus) || {};
-  if (ps.status !== 'OK') { return { error: 'YouTube will not give this video out: ' + String(ps.reason || ps.status || 'unknown reason') }; }
+  if (ps.status !== 'OK') { return { error: 'YouTube is refusing automated requests for this video. ' + HELP }; }
   const vd = j.videoDetails || {};
   if (vd.isLive) { return { error: 'Live streams cannot be downloaded' }; }
-  if (!j.streamingData) { return { error: 'YouTube sent no stream list for this video' }; }
-  const formats = ytPickFormats(j.streamingData);
-  if (!formats.length) { return { error: 'YouTube did not hand out plain download links for this video. It may be protected, so it cannot be saved.' }; }
-  return { title: String(vd.title || 'video'), author: String(vd.author || ''), seconds: parseInt(vd.lengthSeconds, 10) || 0, formats: formats };
+  if (!j.streamingData) { return { error: 'YouTube sent no stream list for this video. ' + HELP }; }
+  formats = ytPickFormats(j.streamingData);
+  if (!formats.length) { return { error: 'This video has no plain download links, so it cannot be saved. ' + HELP }; }
+  return { title: String(vd.title || title), author: String(vd.author || author), seconds: parseInt(vd.lengthSeconds, 10) || seconds, formats: formats };
 }
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId) => { tabConfigs.delete(tabId); blockCounts.delete(tabId); probeSeen.delete(tabId); });
@@ -2322,6 +2450,11 @@ browser.webRequest.onBeforeRequest.addListener(
     if (details.type !== 'main_frame') bump(details.tabId, category);
     const standIn = standInFor(details, category);
     if (standIn) return { redirectUrl: standIn };
+    if (details.type === 'main_frame') {
+      try {
+        if (typeof browser.runtime.getURL === 'function') return { redirectUrl: browser.runtime.getURL('resources/blocked.html') + '#' + encodeURIComponent(hostOfUrl(details.url) + '|' + category) };
+      } catch (_) { /* fall back to cancel */ }
+    }
     return { cancel: true };
   },
   { urls: ['<all_urls>'] },
@@ -2729,6 +2862,7 @@ class GeckoPlatformView(
         try {
             val s = tabs.activate(identityId, tabId)
             view.setSession(s)
+            tabs.registerView(tabId, view)
             CrashDiagnostics.record("geckoview_view_attach_success")
             var downX = 0f
             var downY = 0f
@@ -2803,12 +2937,14 @@ class GeckoPlatformView(
     }
     override fun getView(): View = root
     override fun dispose() {
+        tabs.unregisterView(tabId)
         root.removeCallbacks(finishCheck)
         indicator.resetNow()
         try { view.releaseSession() } catch (e: Exception) {
             Log.e("GhostLeaf", "GeckoView release failed", e)
             CrashDiagnostics.record("geckoview_view_release_failed", e)
         }
+        try { tabs.keepAlive(tabId) } catch (e: Exception) { }
         root.removeAllViews()
     }
 }
@@ -2982,6 +3118,15 @@ class Core(private val act: FragmentActivity) {
             "savePdf" -> Reply.ui(r) { tabs.savePdf(id, c.s("tabId")); null }
             "printPage" -> Reply.ui(r) { tabs.printPage(id, c.s("tabId")); null }
             "recentlyClosed" -> Reply.ui(r) { ids.open(id); tabs.recentlyClosed(id) }
+            "captureThumb" -> Io.ui {
+                try {
+                    tabs.captureThumb(id, c.s("tabId")) { Reply.ok(r, null) }
+                } catch (e: Exception) {
+                    fail(r, e)
+                }
+            }
+            "tabThumb" -> Reply.ui(r) { tabs.thumbOf(id, c.s("tabId")) }
+            "setDesktopMode" -> Reply.ui(r) { tabs.setDesktopMode(id, c.s("tabId"), c.b("enabled", true)); null }
             "reopenClosed" -> Reply.ui(r) { tabs.reopenClosed(id, c.n("index") ?: 0) }
             "pageZoom" -> Reply.ui(r) { tabs.setPageZoom(c.n("percent") ?: 100); null }
             else -> r.notImplemented()
@@ -2994,8 +3139,9 @@ class Core(private val act: FragmentActivity) {
             "addBookmark" -> Reply.io(r) {
                 val i = ids.open(id)
                 if (i.temporary) throw NativeError("TEMPORARY", "Temporary identities do not keep bookmarks")
-                db.addBookmark(i, c.s("url"), c.s("title")); null
+                db.addBookmark(i, c.s("url"), c.s("title"), c.argument<String>("folder") ?: ""); null
             }
+            "setBookmarkFolder" -> Reply.io(r) { db.setBookmarkFolder(ids.open(id), (c.argument<Number>("rowId") ?: 0).toLong(), c.argument<String>("folder") ?: ""); null }
             "removeBookmark" -> Reply.io(r) { db.removeBookmark(ids.open(id), (c.argument<Number>("rowId") ?: 0).toLong()); null }
             "readingList" -> Reply.io(r) { jsonToList(db.listReadingItems(ids.open(id))) }
             "saveReadingItem" -> Reply.io(r) {
@@ -3082,6 +3228,23 @@ class Core(private val act: FragmentActivity) {
             "setPermission" -> Reply.io(r) { db.setPermission(ids.open(id), c.s("origin"), c.s("perm"), if (c.b("allow", false)) 1 else 0); null }
             "removePermission" -> Reply.io(r) { db.removePermission(ids.open(id), c.s("key"), c.s("perm")); null }
             "clearData" -> Reply.ui(r) { clearIdentityData(id, c.argument<String>("confirm")); null }
+            "clearCache" -> Reply.ui(r) {
+                GeckoHost.peek()?.storageController?.clearData(org.mozilla.geckoview.StorageController.ClearFlags.ALL_CACHES)
+                null
+            }
+            "clearTabs" -> Reply.ui(r) {
+                val i = ids.open(id)
+                tabs.closeAllOf(id)
+                tabs.forgetClosedTabs()
+                Io.run { if (!i.temporary) db.replaceTabs(i, emptyList()) }
+                EventHub.emit("tabList", mapOf("identityId" to id, "tabs" to emptyList<Any>()))
+                null
+            }
+            "clearPermissions" -> Reply.io(r) {
+                val i = ids.open(id)
+                db.clearPermissions(i)
+                null
+            }
             "clearSiteData" -> Reply.ui(r) {
                 val i = ids.open(id)
                 GeckoHost.peek()?.storageController?.clearDataForSessionContext(i.contextId)
@@ -3267,6 +3430,8 @@ val maximum = bool("maximumSecurity", false)
     append("  network.IDN_show_punycode: true\n")
     append("  dom.battery.enabled: false\n")
     append("  beacon.enabled: false\n")
+    append("  security.webauthn.webauthn_enable_android_fido2: true\n")
+    append("  security.webauthn.ctap2: true\n")
     if (tor) {
         append("  network.proxy.type: 1\n")
         append("  network.proxy.socks: \"127.0.0.1\"\n")
@@ -3375,7 +3540,7 @@ class TabRow(val id: String, val url: String, val title: String, val pinned: Boo
  * verified in this single-file build. The schema and constraints are the same ones Room would produce.
  */
 class IdentityDb(ctx: Context, private val keys: KeyVault) :
-    SQLiteOpenHelper(ctx.applicationContext, "ghostleaf_identities.db", null, 2) {
+    SQLiteOpenHelper(ctx.applicationContext, "ghostleaf_identities.db", null, 3) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -3417,7 +3582,7 @@ class IdentityDb(ctx: Context, private val keys: KeyVault) :
             """CREATE TABLE identity_bookmarks(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
-                url BLOB NOT NULL, title BLOB NOT NULL, created INTEGER NOT NULL)"""
+                url BLOB NOT NULL, title BLOB NOT NULL, created INTEGER NOT NULL, folder BLOB)"""
         )
         db.execSQL("CREATE INDEX idx_bookmarks_identity ON identity_bookmarks(identity_id, created)")
         db.execSQL("""CREATE TABLE identity_reading_list(
@@ -3453,6 +3618,9 @@ class IdentityDb(ctx: Context, private val keys: KeyVault) :
                 url BLOB NOT NULL, title BLOB NOT NULL, url_hash TEXT NOT NULL,
                 saved INTEGER NOT NULL, UNIQUE(identity_id, url_hash))""")
             db.execSQL("CREATE INDEX idx_reading_identity ON identity_reading_list(identity_id, saved)")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE identity_bookmarks ADD COLUMN folder BLOB")
         }
     }
     private fun enc(i: Identity, col: String, s: String): ByteArray =
@@ -3578,20 +3746,28 @@ class IdentityDb(ctx: Context, private val keys: KeyVault) :
         }
         return out
     }
-    fun addBookmark(i: Identity, url: String, title: String) {
+    fun addBookmark(i: Identity, url: String, title: String, folder: String = "") {
         writableDatabase.insertOrThrow("identity_bookmarks", null, ContentValues().apply {
             put("identity_id", i.id); put("url", enc(i, "bm.url", url)); put("title", enc(i, "bm.title", title))
             put("created", System.currentTimeMillis())
+            if (folder.isNotBlank()) put("folder", enc(i, "bm.folder", folder.trim().take(60)))
         })
+    }
+    fun setBookmarkFolder(i: Identity, rowId: Long, folder: String) {
+        val v = ContentValues()
+        if (folder.isBlank()) v.putNull("folder") else v.put("folder", enc(i, "bm.folder", folder.trim().take(60)))
+        writableDatabase.update("identity_bookmarks", v, "id=? AND identity_id=?", arrayOf(rowId.toString(), i.id))
     }
     fun listBookmarks(i: Identity): String {
         val arr = JSONArray()
         readableDatabase.rawQuery(
-            "SELECT id,url,title,created FROM identity_bookmarks WHERE identity_id=? ORDER BY created DESC", arrayOf(i.id)
+            "SELECT id,url,title,created,folder FROM identity_bookmarks WHERE identity_id=? ORDER BY created DESC", arrayOf(i.id)
         ).use { c ->
             while (c.moveToNext()) {
+                val folderBlob = if (c.isNull(4)) null else c.getBlob(4)
                 arr.put(JSONObject().put("id", c.getLong(0)).put("url", dec(i, "bm.url", c.getBlob(1)))
-                    .put("title", dec(i, "bm.title", c.getBlob(2))).put("created", c.getLong(3)))
+                    .put("title", dec(i, "bm.title", c.getBlob(2))).put("created", c.getLong(3))
+                    .put("folder", if (folderBlob == null) "" else dec(i, "bm.folder", folderBlob)))
             }
         }
         return arr.toString()
@@ -3659,6 +3835,9 @@ class IdentityDb(ctx: Context, private val keys: KeyVault) :
     }
     fun clearHistory(i: Identity) {
         writableDatabase.delete("identity_history", "identity_id=?", arrayOf(i.id))
+    }
+    fun clearPermissions(i: Identity) {
+        writableDatabase.delete("identity_permissions", "identity_id=?", arrayOf(i.id))
     }
     fun clearHistorySince(i: Identity, sinceMillis: Long) {
         writableDatabase.delete("identity_history", "identity_id=? AND visited>=?", arrayOf(i.id, sinceMillis.toString()))
@@ -3871,7 +4050,7 @@ class IdentityManager(private val ctx: Context, val db: IdentityDb, val keys: Ke
      * forgets the in-memory data key. The context marker is retained because
      * GeckoView exposes no completion callback for clearDataForSessionContext.
      */
-    fun destroy(i: Identity, why: String) {
+    fun destroy(i: Identity, why: String, dbOffMain: Boolean = false) {
         closeSessions(i.id)
         db.addPendingWipe(i.contextId)
         try {
@@ -3883,12 +4062,15 @@ class IdentityManager(private val ctx: Context, val db: IdentityDb, val keys: Ke
             unlocked.remove(i.id)
             touched.remove(i.id)
         }
-        if (i.temporary) {
-            keys.forget(i.id)
-        } else {
-            db.delete(i.id)
+        val finish = {
+            if (i.temporary) {
+                keys.forget(i.id)
+            } else {
+                db.delete(i.id)
+            }
+            db.logEvent("identity_removed", null, why + (if (i.temporary) " (temporary)" else ""))
         }
-        db.logEvent("identity_removed", null, why + (if (i.temporary) " (temporary)" else ""))
+        if (dbOffMain) Io.run(finish) else finish()
         onRemoved(i.id)
         EventHub.emit("identityRemoved", mapOf("identityId" to i.id, "reason" to why))
     }
@@ -4007,7 +4189,7 @@ class IdentityManager(private val ctx: Context, val db: IdentityDb, val keys: Ke
         for (i in map.values.toList()) {
             if (i.temporary && i.closePolicy == "inactivity") {
                 val last = touched[i.id] ?: i.lastUsed
-                if (now - last >= i.ttlMinutes * 60_000L) Io.ui { destroy(i, "inactivity") }
+                if (now - last >= i.ttlMinutes * 60_000L) Io.ui { destroy(i, "inactivity", true) }
             }
         }
     }
@@ -4015,7 +4197,7 @@ class IdentityManager(private val ctx: Context, val db: IdentityDb, val keys: Ke
     fun appBackgrounded() {
         for (i in map.values.toList()) {
             if (i.locked && i.autoLock && i.lockSeconds == 0) lock(i.id)
-            if (i.temporary && i.closePolicy == "oneTime") Io.ui { destroy(i, "one-time identity left in the background") }
+            if (i.temporary && i.closePolicy == "oneTime") Io.ui { destroy(i, "one-time identity left in the background", true) }
         }
     }
     fun destroyTemporary(onlyPolicy: String?, why: String) {
@@ -4380,6 +4562,35 @@ class MainActivity : FlutterFragmentActivity() {
     private lateinit var vault: VaultManager
     private var core: Core? = null
     private var pendingExportId: String? = null
+    private fun backupKey(password: String, salt: ByteArray): javax.crypto.spec.SecretKeySpec {
+        val spec = javax.crypto.spec.PBEKeySpec(password.toCharArray(), salt, 310_000, 256)
+        val raw = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        return javax.crypto.spec.SecretKeySpec(raw, "AES")
+    }
+    private fun backupSeal(text: String, password: String): String {
+        if (password.length < 8) throw IllegalArgumentException("Use a password of at least 8 characters")
+        val rnd = java.security.SecureRandom()
+        val salt = ByteArray(16).also { rnd.nextBytes(it) }
+        val iv = ByteArray(12).also { rnd.nextBytes(it) }
+        val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(javax.crypto.Cipher.ENCRYPT_MODE, backupKey(password, salt), javax.crypto.spec.GCMParameterSpec(128, iv))
+        c.updateAAD("GLBK1".toByteArray())
+        val ct = c.doFinal(text.toByteArray(Charsets.UTF_8))
+        return "GLBK1:" + android.util.Base64.encodeToString(salt + iv + ct, android.util.Base64.NO_WRAP)
+    }
+    private fun backupOpen(text: String, password: String): String {
+        val body = text.trim()
+        if (!body.startsWith("GLBK1:")) throw IllegalArgumentException("This is not a GhostLeaf backup file")
+        val raw = try { android.util.Base64.decode(body.removePrefix("GLBK1:"), android.util.Base64.NO_WRAP) } catch (e: Exception) { throw IllegalArgumentException("The backup file is damaged") }
+        if (raw.size < 16 + 12 + 16) throw IllegalArgumentException("The backup file is damaged")
+        val salt = raw.copyOfRange(0, 16)
+        val iv = raw.copyOfRange(16, 28)
+        val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(javax.crypto.Cipher.DECRYPT_MODE, backupKey(password, salt), javax.crypto.spec.GCMParameterSpec(128, iv))
+        c.updateAAD("GLBK1".toByteArray())
+        return try { String(c.doFinal(raw, 28, raw.size - 28), Charsets.UTF_8) } catch (e: Exception) { throw IllegalArgumentException("Wrong password, or the backup file is damaged") }
+    }
+    private var clipClear: Runnable? = null
     private var pendingExportResult: MethodChannel.Result? = null
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashDiagnostics.init(this)
@@ -4410,6 +4621,60 @@ class MainActivity : FlutterFragmentActivity() {
     /** Set by the tab code while a page video is full screen, so leaving the app can start picture-in-picture. */
     @Volatile var videoFullscreen = false
     /** Opens Android's file chooser for a web page's file input. Calls [done] with the chosen files, or an empty list. */
+    private var captureCallback: ((Uri?) -> Unit)? = null
+    private var captureFile: File? = null
+    private var captureUri: Uri? = null
+    private var captureVideo = false
+    private var camPermCallback: ((Boolean) -> Unit)? = null
+    /** Photo or video straight from the camera for pages that ask for it (for example upload an ID photo). */
+    fun capture(video: Boolean, done: (Uri?) -> Unit) {
+        if (captureCallback != null) { done(null); return }
+        captureCallback = done
+        captureVideo = video
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            launchCapture()
+        } else {
+            camPermCallback = { granted -> if (granted) launchCapture() else finishCapture(null) }
+            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQ_CAMPERM)
+        }
+    }
+    private fun finishCapture(uri: Uri?) {
+        val cb = captureCallback
+        captureCallback = null
+        captureFile = null
+        captureUri = null
+        cb?.invoke(uri)
+    }
+    private fun launchCapture() {
+        try {
+            val dir = File(cacheDir, "captures")
+            dir.mkdirs()
+            dir.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 3600_000L) it.delete() }
+            val f = File(dir, "cap_" + System.currentTimeMillis() + (if (captureVideo) ".mp4" else ".jpg"))
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, packageName + ".fileprovider", f)
+            captureFile = f
+            captureUri = uri
+            val i = Intent(if (captureVideo) android.provider.MediaStore.ACTION_VIDEO_CAPTURE else android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_CAPTURE)
+        } catch (e: Exception) {
+            finishCapture(null)
+        }
+    }
+    private var qrResult: MethodChannel.Result? = null
+    private fun startQr(result: MethodChannel.Result) {
+        if (qrResult != null) { result.success(""); return }
+        qrResult = result
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(this, QrScanActivity::class.java), REQ_QR)
+        } catch (e: Exception) {
+            qrResult = null
+            result.success("")
+        }
+    }
     fun pickFiles(mimes: Array<String>, multiple: Boolean, done: (List<Uri>) -> Unit) {
         if (fileCallback != null) { done(emptyList()); return }
         fileCallback = done
@@ -4515,6 +4780,12 @@ class MainActivity : FlutterFragmentActivity() {
         requestPermissions(perms, REQ_PERM)
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (requestCode == REQ_CAMPERM) {
+            val cb = camPermCallback
+            camPermCallback = null
+            cb?.invoke(grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
+            return
+        }
         if (requestCode != REQ_PERM) {
             super.onRequestPermissionsResult(requestCode, permissions, grantResults)
             return
@@ -4620,7 +4891,27 @@ class MainActivity : FlutterFragmentActivity() {
             "vaultExport" -> startExport(call.argument<String>("id") ?: "", result)
             "vaultSaveToDevice" -> async(result) { saveToDevice(call.argument<String>("id") ?: "") }
             "defaultBrowser" -> requestDefaultBrowser(result)
+            "backupSeal" -> async(result) { backupSeal(call.argument<String>("text") ?: "", call.argument<String>("password") ?: "") }
+            "backupOpen" -> async(result) { backupOpen(call.argument<String>("text") ?: "", call.argument<String>("password") ?: "") }
+            "copySensitive" -> {
+                val text = call.argument<String>("text") ?: ""
+                val secs = (call.argument<Number>("seconds") ?: 30).toLong()
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clip = android.content.ClipData.newPlainText("", text)
+                clip.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                cm.setPrimaryClip(clip)
+                clipClear?.let { Io.main.removeCallbacks(it) }
+                val job = Runnable {
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+                    } catch (e: Exception) { }
+                }
+                clipClear = job
+                Io.main.postDelayed(job, secs * 1000L)
+                result.success(true)
+            }
             "voiceSearch" -> startVoice(result)
+            "scanQr" -> startQr(result)
             "saveTextFile" -> startTextSave(call.argument<String>("name") ?: "file.txt", call.argument<String>("mime") ?: "text/plain", call.argument<String>("text") ?: "", result)
             "pickTextFile" -> startTextPick(result)
             "privateDnsMode" -> result.success(
@@ -4765,6 +5056,18 @@ class MainActivity : FlutterFragmentActivity() {
             }
             return
         }
+        if (requestCode == REQ_QR) {
+            val res = qrResult
+            qrResult = null
+            res?.success(if (resultCode == RESULT_OK) (data?.getStringExtra("text") ?: "") else "")
+            return
+        }
+        if (requestCode == REQ_CAPTURE) {
+            val f = captureFile
+            val u = captureUri
+            finishCapture(if (resultCode == RESULT_OK && f != null && f.exists() && f.length() > 0L) u else null)
+            return
+        }
         if (requestCode == REQ_VOICE) {
             val res = voiceResult
             voiceResult = null
@@ -4862,6 +5165,9 @@ class MainActivity : FlutterFragmentActivity() {
         private const val REQ_PDF = 7104
         private const val REQ_ROLE = 7105
         private const val REQ_VOICE = 7106
+        private const val REQ_CAPTURE = 7109
+        private const val REQ_CAMPERM = 7111
+        private const val REQ_QR = 7112
         private const val REQ_TEXT_SAVE = 7107
         private const val REQ_TEXT_PICK = 7108
     }
@@ -4935,6 +5241,9 @@ class TabRecord(val id: String, val identityId: String) {
     var state = ""
     @Volatile var scrollY = 0f
     @Volatile var innerScroll = false
+    @Volatile var pageMedia = false
+    @Volatile var sessionMedia = false
+    @Volatile var mediaCtl: MediaSession? = null
     var historyRow = -1L
     var lastUsed = System.currentTimeMillis()
     var port: WebExtension.Port? = null
@@ -4964,6 +5273,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     init {
         ids.closeSessions = { id -> Io.ui { closeAllOf(id) } }
         ids.onLocked = { id -> Io.ui { onIdentityLocked(id) } }
+        MediaBus.handler = { a -> mediaControl(a) }
     }
     fun startRuntime() {
         val rt = GeckoHost.get(ctx)
@@ -5006,6 +5316,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     }
     private fun fromPage(tab: TabRecord, m: JSONObject) {
         if (m.optString("cmd") == "inner") { tab.innerScroll = m.optBoolean("v", false); return }
+        if (m.optString("cmd") == "media") { tab.pageMedia = m.optBoolean("v", false); Io.ui { syncMedia(tab) }; return }
         val rid = m.optString("rid")
         val cb = tab.waiting.remove(rid) ?: return
         cb(jsonToMap(m))
@@ -5112,7 +5423,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             .usePrivateMode(i.temporary)
             .userAgentMode(if (tab.desktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP else GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
             .viewportMode(if (tab.desktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP else GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
-            .suspendMediaWhenInactive(true)
+            .suspendMediaWhenInactive(false)
             .build()
         return GeckoSession(settings)
     }
@@ -5400,10 +5711,10 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             }
         }
         s.mediaSessionDelegate = object : MediaSession.Delegate {
-            override fun onPlay(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, true) }
-            override fun onPause(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
-            override fun onStop(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
-            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) { mediaPlaying(tab.id, false) }
+            override fun onPlay(session: GeckoSession, mediaSession: MediaSession) { tab.mediaCtl = mediaSession; tab.sessionMedia = true; syncMedia(tab) }
+            override fun onPause(session: GeckoSession, mediaSession: MediaSession) { tab.mediaCtl = mediaSession; tab.sessionMedia = false; syncMedia(tab) }
+            override fun onStop(session: GeckoSession, mediaSession: MediaSession) { tab.mediaCtl = null; tab.sessionMedia = false; syncMedia(tab) }
+            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) { tab.mediaCtl = null; tab.sessionMedia = false; syncMedia(tab) }
         }
         s.contentBlockingDelegate = object : ContentBlocking.Delegate {
             override fun onContentBlocked(session: GeckoSession, event: ContentBlocking.BlockEvent) {
@@ -5528,6 +5839,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 .show()
         }
     }
+    private fun syncMedia(tab: TabRecord) { mediaPlaying(tab.id, tab.pageMedia || tab.sessionMedia) }
     private fun mediaPlaying(tabId: String, playing: Boolean) {
         if (playing) playingTabs.add(tabId) else playingTabs.remove(tabId)
         val act = activity ?: return
@@ -5541,6 +5853,13 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             if (playingTabs.isNotEmpty()) act.startForegroundService(intent) else act.stopService(intent)
         } catch (e: Exception) {
             android.util.Log.w("GhostLeaf", "Background playback service could not change state: " + e.javaClass.simpleName)
+        }
+    }
+    /** Pause or stop buttons of the playback notification. */
+    fun mediaControl(action: String) {
+        for (id in playingTabs.toList()) {
+            val ctl = tabs[id]?.mediaCtl ?: continue
+            try { if (action == "stop") ctl.stop() else ctl.pause() } catch (e: Exception) { }
         }
     }
     private var askedNotifications = false
@@ -5833,6 +6152,44 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }
         persistSoon(identityId)
     }
+    private val views = HashMap<String, java.lang.ref.WeakReference<org.mozilla.geckoview.GeckoView>>()
+    private val thumbs = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    fun registerView(tabId: String, v: org.mozilla.geckoview.GeckoView) { views[tabId] = java.lang.ref.WeakReference(v) }
+    fun unregisterView(tabId: String) { views.remove(tabId) }
+    fun thumbOf(identityId: String, tabId: String): ByteArray? { owned(identityId, tabId); return thumbs[tabId] }
+    /** Takes a small picture of the visible tab for the tab switcher. Kept in memory only, never written to disk. */
+    fun captureThumb(identityId: String, tabId: String, done: () -> Unit) {
+        owned(identityId, tabId)
+        val v = views[tabId]?.get()
+        if (v == null) { done(); return }
+        try {
+            v.capturePixels().accept(
+                { bmp ->
+                    try {
+                        if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                            val w = 360
+                            val h = (bmp.height * (w.toFloat() / bmp.width.toFloat())).toInt().coerceAtLeast(1)
+                            val small = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
+                            val out = java.io.ByteArrayOutputStream()
+                            small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out)
+                            thumbs[tabId] = out.toByteArray()
+                        }
+                    } catch (e: Exception) { }
+                    done()
+                },
+                { _ -> done() }
+            )
+        } catch (e: Exception) { done() }
+    }
+    fun setDesktopMode(identityId: String, tabId: String, enabled: Boolean) {
+        val tab = owned(identityId, tabId)
+        if (tab.desktopMode != enabled) toggleDesktopMode(identityId, tabId)
+    }
+    /** A tab that is playing sound or video stays awake after its view is gone, so playback never pauses. */
+    fun keepAlive(tabId: String) {
+        val t = tabs[tabId] ?: return
+        if (t.pageMedia || t.sessionMedia) { try { t.session?.setActive(true) } catch (e: Exception) { } }
+    }
     /** Called by the platform view when a tab becomes visible. */
     fun activate(identityId: String, tabId: String): GeckoSession {
         val t = owned(identityId, tabId)
@@ -5889,6 +6246,10 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             while (list.size > 15) list.removeAt(list.size - 1)
         }
         tabs.remove(tabId)
+        thumbs.remove(tabId)
+        t.pageMedia = false
+        t.sessionMedia = false
+        playingTabs.remove(tabId)
         try { t.session?.close() } catch (e: Exception) { }
         t.session = null
         if (selected[identityId] == tabId) {
@@ -5904,6 +6265,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     }
     fun closeAllOf(identityId: String) {
         closedTabs.remove(identityId)
+        for (t in tabsOf(identityId)) thumbs.remove(t.id)
         for (t in tabsOf(identityId)) {
             tabs.remove(t.id)
             try { t.session?.close() } catch (e: Exception) { }
@@ -5919,6 +6281,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     /** Panic / lock-all: persists, then frees every session of permanent identities (state stays encrypted on disk). */
     fun releaseAllPermanent() {
         forgetClosedTabs()
+        thumbs.clear()
         persistAll()
         for (t in tabs.values.toList()) {
             if (ids.find(t.identityId)?.temporary == false) suspend(t)
@@ -6148,6 +6511,15 @@ object WebDialogs {
         if (main == null || !ok(main)) { result.finish(prompt.dismiss()); return result }
         val multiple = prompt.type == PromptDelegate.FilePrompt.Type.MULTIPLE
         val mimes = (prompt.mimeTypes ?: emptyArray<String>()).filter { it.contains("/") }.toTypedArray()
+        val wantsCapture = try { prompt.capture != PromptDelegate.FilePrompt.Capture.NONE } catch (e: Exception) { false }
+        val mediaOnly = mimes.isNotEmpty() && mimes.all { it.startsWith("image/") || it.startsWith("video/") }
+        if (wantsCapture && mediaOnly) {
+            val video = mimes.none { it.startsWith("image/") }
+            main.capture(video) { uri ->
+                if (uri == null) result.finish(prompt.dismiss()) else result.finish(prompt.confirm(main, uri))
+            }
+            return result
+        }
         main.pickFiles(mimes, multiple) { uris ->
             if (uris.isEmpty()) result.finish(prompt.dismiss())
             else if (multiple) result.finish(prompt.confirm(main, uris.toTypedArray()))
@@ -6157,6 +6529,116 @@ object WebDialogs {
     }
 }
 GHOSTLEAF_EOF
+cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/QrScanActivity.kt <<'GHOSTLEAF_EOF'
+package com.ghostleaf.ghostleaf
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import java.util.concurrent.Executors
+/** Full-screen QR scanner. Decodes on the phone only; nothing is stored or sent anywhere. */
+class QrScanActivity : FragmentActivity() {
+    private lateinit var preview: PreviewView
+    private val worker = Executors.newSingleThreadExecutor()
+    @Volatile private var finished = false
+    private val reader = MultiFormatReader().apply {
+        setHints(mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true,
+        ))
+    }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        preview = PreviewView(this)
+        val root = FrameLayout(this)
+        root.addView(preview, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val cancel = Button(this)
+        cancel.text = "Cancel"
+        cancel.setOnClickListener { finish() }
+        val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        lp.bottomMargin = 120
+        root.addView(cancel, lp)
+        setContentView(root)
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
+        else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+    }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            Toast.makeText(this, "Camera permission is needed to scan", Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            try {
+                val provider = future.get()
+                val view = Preview.Builder().build()
+                view.setSurfaceProvider(preview.surfaceProvider)
+                val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                analysis.setAnalyzer(worker) { image -> scan(image) }
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, view, analysis)
+            } catch (e: Exception) {
+                Toast.makeText(this, "The camera could not be started", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+    private fun scan(image: ImageProxy) {
+        try {
+            if (finished) return
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val data = ByteArray(buf.remaining())
+            buf.get(data)
+            val rowStride = plane.rowStride
+            val source = PlanarYUVLuminanceSource(data, rowStride, image.height, 0, 0, image.width, image.height, false)
+            val result = reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
+            val text = result.text
+            if (!text.isNullOrEmpty() && !finished) {
+                finished = true
+                runOnUiThread {
+                    setResult(RESULT_OK, Intent().putExtra("text", text))
+                    finish()
+                }
+            }
+        } catch (e: Exception) {
+            // no code in this frame
+        } finally {
+            try { reader.reset() } catch (e: Exception) { }
+            image.close()
+        }
+    }
+    override fun onDestroy() {
+        worker.shutdown()
+        super.onDestroy()
+    }
+}
+GHOSTLEAF_EOF
+mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/MediaPlaybackService.kt)"
 cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/MediaPlaybackService.kt <<'GHOSTLEAF_EOF'
 package com.ghostleaf.ghostleaf
 import android.app.Notification
@@ -6173,9 +6655,23 @@ import android.os.IBinder
  * Keeps GhostLeaf alive while a page is playing audio or video and the app is in the background.
  * The notification never shows the page title or address.
  */
+object MediaBus {
+    @Volatile var handler: ((String) -> Unit)? = null
+}
 class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
+    private fun action(name: String, label: String): Notification.Action {
+        val pi = PendingIntent.getService(
+            this, name.hashCode(), Intent(this, MediaPlaybackService::class.java).setAction(name),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, applicationInfo.icon), label, pi).build()
+    }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val act = intent?.action
+        if (act == "gl.pause" || act == "gl.stop") {
+            Io.ui { MediaBus.handler?.invoke(if (act == "gl.stop") "stop" else "pause") }
+        }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("media", "Media playback", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(
@@ -6185,6 +6681,8 @@ class MediaPlaybackService : Service() {
         val note = Notification.Builder(this, "media")
             .setContentTitle("GhostLeaf")
             .setContentText("Playing media")
+            .addAction(action("gl.pause", "Pause"))
+            .addAction(action("gl.stop", "Stop"))
             .setSmallIcon(applicationInfo.icon)
             .setContentIntent(open)
             .setOngoing(true)
@@ -6217,6 +6715,7 @@ object Io {
             try {
                 block()
             } catch (e: Exception) {
+                CrashDiagnostics.record("background_task_failed", e)
             }
         }
     }
@@ -6396,15 +6895,22 @@ class VaultManager(private val ctx: Context) {
         c.updateAAD(aad)
         return c.doFinal(blob.copyOfRange(12, blob.size))
     }
+    @Volatile private var indexUnreadable = false
     private fun readIndex(): JSONArray {
-        if (!indexFile.exists()) return JSONArray()
+        if (!indexFile.exists()) { indexUnreadable = false; return JSONArray() }
         return try {
-            JSONArray(String(unseal(indexFile.readBytes(), "index".toByteArray()), Charsets.UTF_8))
+            val a = JSONArray(String(unseal(indexFile.readBytes(), "index".toByteArray()), Charsets.UTF_8))
+            indexUnreadable = false
+            a
         } catch (e: Exception) {
+            // Never treat an unreadable index as an empty one: writing over it would orphan every vault file.
+            indexUnreadable = true
+            CrashDiagnostics.record("vault_index_unreadable", e)
             JSONArray()
         }
     }
     private fun writeIndex(arr: JSONArray) {
+        if (indexUnreadable) throw IOException("The vault index could not be read just now. Nothing was changed. Try again.")
         val tmp = File(dir, "index.tmp")
         tmp.writeBytes(seal(arr.toString().toByteArray(Charsets.UTF_8), "index".toByteArray()))
         if (!tmp.renameTo(indexFile)) {
@@ -6669,6 +7175,13 @@ cat > android/app/src/main/res/values/styles.xml <<'GHOSTLEAF_EOF'
         <item name="android:windowBackground">?android:colorBackground</item>
     </style>
 </resources>
+GHOSTLEAF_EOF
+mkdir -p "$(dirname android/app/src/main/res/xml/file_paths.xml)"
+cat > android/app/src/main/res/xml/file_paths.xml <<'GHOSTLEAF_EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="captures" path="captures/" />
+</paths>
 GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/res/xml/data_extraction_rules.xml)"
 cat > android/app/src/main/res/xml/data_extraction_rules.xml <<'GHOSTLEAF_EOF'
@@ -8030,6 +8543,7 @@ GHOSTLEAF_EOF
 mkdir -p "$(dirname lib/services/gecko_api.dart)"
 cat > lib/services/gecko_api.dart <<'GHOSTLEAF_EOF'
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' show Color;
 import 'package:flutter/services.dart';
 import 'native_bridge.dart';
@@ -8231,6 +8745,13 @@ class GeckoApi {
     final d = await _call(_tabs, 'reopenClosed', {'identityId': identityId, 'index': index});
     return d is Map && d['id'] != null ? d['id'].toString() : null;
   }
+  static Future<void> captureThumb(String identityId, String tabId) => _call(_tabs, 'captureThumb', {'identityId': identityId, 'tabId': tabId});
+  static Future<Uint8List?> tabThumb(String identityId, String tabId) async {
+    final d = await _call(_tabs, 'tabThumb', {'identityId': identityId, 'tabId': tabId});
+    return d is Uint8List ? d : null;
+  }
+  static Future<void> setDesktopMode(String identityId, String tabId, bool enabled) =>
+      _call(_tabs, 'setDesktopMode', {'identityId': identityId, 'tabId': tabId, 'enabled': enabled});
   static Future<void> printPage(String identityId, String tabId) => _call(_tabs, 'printPage', {'identityId': identityId, 'tabId': tabId});
   static Future<Map<Object?, Object?>> ytFormats(String identityId, String tabId, String videoId) async {
     final d = await _call(_browser, 'ytFormats', {'identityId': identityId, 'tabId': tabId, 'videoId': videoId});
@@ -8245,8 +8766,10 @@ class GeckoApi {
   static Future<void> exitFullscreen(String identityId, String tabId) => _call(_tabs, 'exitFullscreen', {'identityId': identityId, 'tabId': tabId});
   static Future<void> hideIdentity(String identityId) => _call(_tabs, 'hide', {'identityId': identityId});
   static Future<List<Map<Object?, Object?>>> bookmarks(String identityId) async => _rows(await _call(_browser, 'bookmarks', {'identityId': identityId}));
-  static Future<void> addBookmark(String identityId, String url, String title) =>
-      _call(_browser, 'addBookmark', {'identityId': identityId, 'url': url, 'title': title});
+  static Future<void> addBookmark(String identityId, String url, String title, {String folder = ''}) =>
+      _call(_browser, 'addBookmark', {'identityId': identityId, 'url': url, 'title': title, 'folder': folder});
+  static Future<void> setBookmarkFolder(String identityId, int rowId, String folder) =>
+      _call(_browser, 'setBookmarkFolder', {'identityId': identityId, 'rowId': rowId, 'folder': folder});
   static Future<void> removeBookmark(String identityId, int rowId) => _call(_browser, 'removeBookmark', {'identityId': identityId, 'rowId': rowId});
   static Future<List<Map<Object?, Object?>>> readingList(String identityId) async => _rows(await _call(_browser, 'readingList', {'identityId': identityId}));
   static Future<void> saveReadingItem(String identityId, String url, String title) =>
@@ -8255,6 +8778,9 @@ class GeckoApi {
       _call(_browser, 'removeReadingItem', {'identityId': identityId, 'rowId': rowId});
   static Future<List<Map<Object?, Object?>>> history(String identityId) async => _rows(await _call(_browser, 'history', {'identityId': identityId, 'limit': 200}));
   static Future<void> clearHistory(String identityId, {int sinceMillis = 0}) => _call(_browser, 'clearHistory', {'identityId': identityId, 'since': sinceMillis});
+  static Future<void> clearCache(String identityId) => _call(_privacy, 'clearCache', {'identityId': identityId});
+  static Future<void> clearTabs(String identityId) => _call(_privacy, 'clearTabs', {'identityId': identityId});
+  static Future<void> clearPermissions(String identityId) => _call(_privacy, 'clearPermissions', {'identityId': identityId});
   static Future<void> clearSiteData(String identityId) => _call(_privacy, 'clearSiteData', {'identityId': identityId});
   static Future<Map<Object?, Object?>> pageTool(String identityId, String tabId, String which) async {
     final d = await _call(_browser, which, {'identityId': identityId, 'tabId': tabId});
@@ -8764,6 +9290,13 @@ class NativeBridge {
     await _ch.invokeMethod<void>('vaultWipe');
   }
   static Future<String> privateDnsMode() async => await _ch.invokeMethod<String>('privateDnsMode') ?? 'unknown';
+  static Future<String> scanQr() async {
+    try {
+      return await _ch.invokeMethod<String>('scanQr') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
   static Future<String> voiceSearch() async {
     try {
       return await _ch.invokeMethod<String>('voiceSearch') ?? '';
@@ -8784,6 +9317,13 @@ class NativeBridge {
     } catch (_) {
       return '';
     }
+  }
+  static Future<String> backupSeal(String text, String password) async =>
+      await _ch.invokeMethod<String>('backupSeal', {'text': text, 'password': password}) ?? '';
+  static Future<String> backupOpen(String text, String password) async =>
+      await _ch.invokeMethod<String>('backupOpen', {'text': text, 'password': password}) ?? '';
+  static Future<void> copySensitive(String text, {int seconds = 30}) async {
+    await _ch.invokeMethod<bool>('copySensitive', {'text': text, 'seconds': seconds});
   }
   static Future<String> defaultBrowser() async {
     try {
@@ -8874,12 +9414,54 @@ class PasswordStore extends ChangeNotifier {
     notifyListeners();
     await _save();
   }
+  Future<void> clearAll() async {
+    await ensureLoaded();
+    items.clear();
+    notifyListeners();
+    await _save();
+  }
   void forget() {
     items.clear();
     _loaded = false;
     notifyListeners();
   }
   static String newId() => '${DateTime.now().microsecondsSinceEpoch}${math.Random.secure().nextInt(1 << 20)}';
+}
+/// Article text saved with Reading List items so they can be read without a connection. Stored in the encrypted blob store.
+class OfflineArticles {
+  static const int _max = 40;
+  static Future<Map<String, dynamic>> _all() async {
+    final raw = await NativeBridge.blobGet('offline');
+    if (raw.isEmpty) return <String, dynamic>{};
+    try {
+      final d = jsonDecode(raw);
+      if (d is Map) return Map<String, dynamic>.from(d);
+    } catch (_) {/* damaged: start again */}
+    return <String, dynamic>{};
+  }
+  static Future<void> save(String identityId, String url, String title, List<List<String>> blocks) async {
+    final all = await _all();
+    final key = '$identityId|$url';
+    all.remove(key);
+    all[key] = {'t': title, 'b': blocks};
+    while (all.length > _max) {
+      all.remove(all.keys.first);
+    }
+    await NativeBridge.blobPut('offline', jsonEncode(all));
+  }
+  static Future<Set<String>> urls(String identityId) async {
+    final all = await _all();
+    final prefix = '$identityId|';
+    return {for (final k in all.keys) if (k.startsWith(prefix)) k.substring(prefix.length)};
+  }
+  static Future<Map<String, dynamic>?> load(String identityId, String url) async {
+    final v = (await _all())['$identityId|$url'];
+    return v is Map ? Map<String, dynamic>.from(v) : null;
+  }
+  static Future<void> remove(String identityId, String url) async {
+    final all = await _all();
+    if (all.remove('$identityId|$url') != null) await NativeBridge.blobPut('offline', jsonEncode(all));
+  }
 }
 String generatePassword({int length = 20}) {
   const chars = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#\$%^&*-_=+?';
@@ -8949,6 +9531,62 @@ class AppSettings extends ChangeNotifier {
   Future<void> setAppLock(bool v) => _set('appLock', v);
   bool get restoreSession => _p.getBool('restoreSession') ?? false;
   Future<void> setRestoreSession(bool v) => _set('restoreSession', v);
+  String? _tgRaw;
+  Map<String, String> _tgMap = <String, String>{};
+  Map<String, String> get tabGroups {
+    final raw = _p.getString('tabGroups');
+    if (raw != null && raw == _tgRaw) return Map<String, String>.of(_tgMap);
+    var out = <String, String>{};
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final m = jsonDecode(raw);
+        if (m is Map) out = {for (final e in m.entries) e.key.toString(): e.value.toString()};
+      } catch (_) {/* damaged value: start again */}
+    }
+    _tgRaw = raw;
+    _tgMap = out;
+    return Map<String, String>.of(out);
+  }
+  Future<void> setTabGroup(String tabId, String? group) async {
+    final m = tabGroups;
+    if (group == null || group.trim().isEmpty) {
+      m.remove(tabId);
+    } else {
+      m[tabId] = group.trim();
+    }
+    await _set('tabGroups', jsonEncode(m));
+  }
+  String? _ssRaw;
+  Map<String, dynamic> _ssMap = <String, dynamic>{};
+  Map<String, dynamic> get siteSettings {
+    final raw = _p.getString('siteSettings');
+    if (raw != null && raw == _ssRaw) return Map<String, dynamic>.of(_ssMap);
+    var out = <String, dynamic>{};
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final m = jsonDecode(raw);
+        if (m is Map) out = {for (final e in m.entries) e.key.toString(): e.value};
+      } catch (_) {/* damaged value: start again */}
+    }
+    _ssRaw = raw;
+    _ssMap = out;
+    return Map<String, dynamic>.of(out);
+  }
+  Map<String, dynamic>? siteSetting(String host) {
+    final v = siteSettings[host.toLowerCase()];
+    return v is Map ? {for (final e in v.entries) e.key.toString(): e.value} : null;
+  }
+  Future<void> clearSiteSettings() => _set('siteSettings', '{}');
+  Future<void> saveSiteSetting(String host, {bool desktop = false, int? zoom}) async {
+    final m = siteSettings;
+    final key = host.toLowerCase();
+    if (!desktop && zoom == null) {
+      m.remove(key);
+    } else {
+      m[key] = {'d': desktop, if (zoom != null) 'z': zoom.clamp(50, 200)};
+    }
+    await _set('siteSettings', jsonEncode(m));
+  }
   bool get clearOnExit => _p.getBool('clearOnExit') ?? false;
   Future<void> setClearOnExit(bool v) => _set('clearOnExit', v);
   bool get webForceDark => _p.getBool('webForceDark') ?? false;
@@ -8965,6 +9603,46 @@ class AppSettings extends ChangeNotifier {
   Future<void> setThemeMode(String v) => _set('themeMode', v);
   int get accentColor => _p.getInt('accentColor') ?? 0;
   Future<void> setAccentColor(int v) => _set('accentColor', v);
+  Map<String, Object> exportAll() {
+    final out = <String, Object>{};
+    for (final k in _p.getKeys()) {
+      final v = _p.get(k);
+      if (v is bool || v is int || v is String) out[k] = v!;
+    }
+    return out;
+  }
+  Future<void> importAll(Map<String, dynamic> m) async {
+    for (final e in m.entries) {
+      final v = e.value;
+      if (v is bool) {
+        await _p.setBool(e.key, v);
+      } else if (v is int) {
+        await _p.setInt(e.key, v);
+      } else if (v is String) {
+        await _p.setString(e.key, v);
+      }
+    }
+    notifyListeners();
+  }
+  bool get addressAtBottom => _p.getBool('addressAtBottom') ?? false;
+  Future<void> setAddressAtBottom(bool v) => _set('addressAtBottom', v);
+  List<List<String>> get quickTiles {
+    final raw = _p.getString('quickTiles');
+    if (raw == null) {
+      return [
+        ['DuckDuckGo', 'https://duckduckgo.com'],
+        ['YouTube', 'https://www.youtube.com'],
+        ['Wikipedia', 'https://www.wikipedia.org'],
+        ['GitHub', 'https://github.com'],
+      ];
+    }
+    try {
+      final d = jsonDecode(raw);
+      if (d is List) return [for (final e in d) if (e is List && e.length >= 2) [e[0].toString(), e[1].toString()]];
+    } catch (_) {/* damaged value: start again */}
+    return <List<String>>[];
+  }
+  Future<void> setQuickTiles(List<List<String>> tiles) => _set('quickTiles', jsonEncode(tiles));
   bool get compactMode => _p.getBool('compactMode') ?? false;
   Future<void> setCompactMode(bool v) => _set('compactMode', v);
   int get appFontScale => (_p.getInt('appFontScale') ?? 100).clamp(100, 150).toInt();
@@ -9100,6 +9778,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpClient;
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../security/security_shield.dart';
@@ -9170,6 +9849,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     _c.toast.removeListener(_onToast);
     _urlFocus.removeListener(_onUrlFocus);
     _tabFilter.dispose();
+    _thumbVersion.dispose();
     _suggTimer?.cancel();
     _c.dispose();
     _downloads.dispose();
@@ -9241,7 +9921,83 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   void _onSettingsChanged() {
     unawaited(GeckoApi.setAccessibility('').then((_) {}, onError: (Object _) {}));
   }
+  Future<void> _scanQr() async {
+    final text = (await NativeBridge.scanQr()).trim();
+    if (text.isEmpty || !mounted) return;
+    final shown = text.length > 300 ? '${text.substring(0, 300)}…' : text;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('QR code scanned'),
+        content: SelectableText(shown),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Copy only')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Open / search')),
+        ],
+      ),
+    );
+    if (go == true) {
+      unawaited(_submit(text));
+    } else if (go == false) {
+      await Clipboard.setData(ClipboardData(text: text));
+      _toast('Copied');
+    }
+  }
+  String _siteKey = '';
+  Future<void> _applySite(TabInfo t) async {
+    final id = _c.activeId;
+    if (id == null) return;
+    final p = _s.siteSetting(t.host);
+    final z = p != null && p['z'] is num ? (p['z'] as num).toInt() : _s.pageTextZoom;
+    try {
+      await GeckoApi.setPageZoom(id, z);
+      if (p != null && p['d'] == true) await GeckoApi.setDesktopMode(id, t.id, true);
+    } catch (_) {/* best effort */}
+  }
+  Future<void> _siteSettings() async {
+    final tab = _c.selected;
+    if (tab == null || tab.host.isEmpty) return _toast('Open a webpage first');
+    final cur = _s.siteSetting(tab.host);
+    var desktop = cur != null && cur['d'] == true;
+    var custom = cur != null && cur['z'] is num;
+    var zoom = custom ? (cur!['z'] as num).toDouble() : _s.pageTextZoom.toDouble();
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => AlertDialog(
+          title: Text('Settings for ${tab.host}'),
+          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Always request desktop site'), value: desktop, onChanged: (v) => set(() => desktop = v)),
+            SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Own text size for this site'), value: custom, onChanged: (v) => set(() => custom = v)),
+            if (custom) Slider(value: zoom.clamp(50, 200), min: 50, max: 200, divisions: 30, label: '${zoom.round()}%', onChanged: (v) => set(() => zoom = v)),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(ctx, 'reset'), child: const Text('Reset')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('Save')),
+          ],
+        ),
+      ),
+    );
+    if (res == null) return;
+    if (res == 'reset') {
+      await _s.saveSiteSetting(tab.host);
+    } else {
+      await _s.saveSiteSetting(tab.host, desktop: desktop, zoom: custom ? zoom.round() : null);
+    }
+    _siteKey = '';
+    await _applySite(tab);
+    _toast(res == 'reset' ? 'Site settings reset' : 'Saved for ${tab.host}');
+  }
   void _syncUrl() {
+    final cur = _c.selected;
+    if (cur != null && !_showHome && cur.host.isNotEmpty) {
+      final key = '${cur.id}|${cur.host}';
+      if (key != _siteKey) {
+        _siteKey = key;
+        unawaited(_applySite(cur));
+      }
+    }
     final t = _c.selected;
     final u = _showHome ? '' : (t?.url ?? '');
     if (u != _shownUrl && !_urlFocus.hasFocus) {
@@ -9507,9 +10263,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         ('newTab', Icons.add_box_outlined, 'New tab'),
         ('reopenClosed', Icons.restore_from_trash_outlined, 'Reopen closed tab'),
         ('bookmark', Icons.bookmark_add_outlined, 'Bookmark this page'),
+        ('bookmarks', Icons.bookmarks_outlined, 'Bookmarks'),
         ('pageTools', Icons.web_outlined, 'Page tools  ›'),
         ('history', Icons.history, 'History'),
         ('clearBrowsing', Icons.cleaning_services_outlined, 'Clear browsing data'),
+        ('backup', Icons.backup_outlined, 'Backup and restore'),
         ('readingList', Icons.bookmark_added_outlined, 'Reading list'),
         ('downloads', Icons.download_outlined, 'Downloads and vault'),
         ('passwords', Icons.key_outlined, 'Password vault'),
@@ -9526,6 +10284,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         ('translate', Icons.translate, 'Translate page'),
         ('desktop', Icons.desktop_windows_outlined, 'Toggle desktop site'),
         ('textSize', Icons.format_size, 'Page text size'),
+        ('siteSettings', Icons.tune, 'Site settings'),
         ('saveLater', Icons.bookmark_added_outlined, 'Save to reading list'),
         ('copyLink', Icons.link, 'Copy page link'),
         ('share', Icons.share_outlined, 'Share page'),
@@ -9764,47 +10523,62 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   Future<void> _clearBrowsingData() async {
     final id = _c.activeId;
     if (id == null) return;
+    await _passwords.ensureLoaded();
     var history = true;
-    var site = false;
-    var range = 1;
+    var site = true;
+    var cache = true;
+    var tabsOpt = false;
+    var pass = false;
+    var siteSet = false;
+    var range = 3;
+    final tabCount = _c.tabs.length;
+    final passCount = _passwords.items.length;
     final go = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, set) => AlertDialog(
-          title: const Text('Clear browsing data'),
-          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            DropdownButton<int>(
-              value: range,
-              isExpanded: true,
-              items: const [
-                DropdownMenuItem(value: 0, child: Text('Last hour')),
-                DropdownMenuItem(value: 1, child: Text('Last 24 hours')),
-                DropdownMenuItem(value: 2, child: Text('Last 7 days')),
-                DropdownMenuItem(value: 3, child: Text('All time')),
-              ],
-              onChanged: (v) => set(() => range = v ?? range),
+        builder: (ctx, set) {
+          Widget row(IconData icon, String title, String sub, bool v, void Function(bool) f) => CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                secondary: Icon(icon),
+                value: v,
+                onChanged: (x) => set(() => f(x ?? false)),
+                title: Text(title),
+                subtitle: Text(sub, style: const TextStyle(fontSize: 11)),
+              );
+          return AlertDialog(
+            title: const Text('Delete browsing data'),
+            content: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                DropdownButton<int>(
+                  value: range,
+                  isExpanded: true,
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('Last hour')),
+                    DropdownMenuItem(value: 1, child: Text('Last 24 hours')),
+                    DropdownMenuItem(value: 2, child: Text('Last 7 days')),
+                    DropdownMenuItem(value: 3, child: Text('All time')),
+                  ],
+                  onChanged: (v) => set(() => range = v ?? range),
+                ),
+                const Text('The time range applies to browsing history. Everything else is cleared completely.', style: TextStyle(fontSize: 11)),
+                row(Icons.history, 'Browsing history', 'Pages you visited in this identity', history, (v) => history = v),
+                row(Icons.cookie_outlined, 'Cookies and site data', 'Signs you out of most sites', site, (v) => site = v),
+                row(Icons.image_outlined, 'Cached images and files', 'Some sites may load more slowly next time', cache, (v) => cache = v),
+                row(Icons.tab, 'Tabs', '$tabCount ${tabCount == 1 ? 'tab' : 'tabs'} in this identity, plus recently closed', tabsOpt, (v) => tabsOpt = v),
+                row(Icons.key_outlined, 'Saved passwords', '$passCount saved in the password vault', pass, (v) => pass = v),
+                row(Icons.tune, 'Site settings', 'Permissions, desktop mode and zoom per site', siteSet, (v) => siteSet = v),
+              ]),
             ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              value: history,
-              onChanged: (v) => set(() => history = v ?? false),
-              title: const Text('Browsing history'),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              value: site,
-              onChanged: (v) => set(() => site = v ?? false),
-              title: const Text('Cookies, site data and cache'),
-              subtitle: const Text('Always clears everything for this identity and signs you out of sites, whatever the time range.', style: TextStyle(fontSize: 11)),
-            ),
-          ]),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(onPressed: history || site ? () => Navigator.pop(ctx, true) : null, child: const Text('Clear')),
-          ],
-        ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              FilledButton(
+                onPressed: history || site || cache || tabsOpt || pass || siteSet ? () => Navigator.pop(ctx, true) : null,
+                child: const Text('Delete data'),
+              ),
+            ],
+          );
+        },
       ),
     );
     if (go != true) return;
@@ -9816,8 +10590,21 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         _homeHistory = GeckoApi.history(id);
       }
       if (site) await GeckoApi.clearSiteData(id);
+      if (cache && !site) await GeckoApi.clearCache(id);
+      if (siteSet) {
+        await GeckoApi.clearPermissions(id);
+        await _s.clearSiteSettings();
+      }
+      if (pass) await _passwords.clearAll();
+      if (tabsOpt) {
+        await GeckoApi.clearTabs(id);
+        for (final t in List<TabInfo>.from(_c.tabs)) {
+          await _s.setTabGroup(t.id, null);
+        }
+        await _c.loadTabs();
+      }
       if (mounted) setState(() {});
-      _toast('Browsing data cleared');
+      _toast('Browsing data deleted');
     } on NativeFailure catch (e) {
       _toast(e.toString());
     }
@@ -10086,7 +10873,21 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (id == null || t == null || t.url.isEmpty) return _toast('Open a webpage first');
     try {
       await GeckoApi.saveReadingItem(id, t.url, t.title);
-      _toast('Saved to Reading List');
+      var offline = false;
+      try {
+        final res = await GeckoApi.pageTool(id, t.id, 'reader');
+        final list = res['blocks'];
+        final blocks = <List<String>>[
+          if (list is List)
+            for (final b in list)
+              if (b is Map) [(b['t'] ?? 'P').toString(), (b['x'] ?? '').toString()],
+        ];
+        if (blocks.isNotEmpty) {
+          await OfflineArticles.save(id, t.url, t.title, blocks);
+          offline = true;
+        }
+      } catch (_) {/* saved without offline text */}
+      _toast(offline ? 'Saved to Reading List, readable offline' : 'Saved to Reading List');
     } on NativeFailure catch (e) {
       _toast(e.toString());
     }
@@ -10171,6 +10972,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
           ListTile(title: Text(tab.label, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(tab.host)),
           ListTile(leading: const Icon(Icons.open_in_browser), title: const Text('Switch to tab'), onTap: () => Navigator.pop(ctx, 'select')),
           ListTile(leading: Icon(tab.pinned ? Icons.push_pin : Icons.push_pin_outlined), title: Text(tab.pinned ? 'Unpin tab' : 'Pin tab'), onTap: () => Navigator.pop(ctx, 'pin')),
+          ListTile(leading: const Icon(Icons.folder_outlined), title: Text(_s.tabGroups.containsKey(tab.id) ? 'Change group' : 'Add to group'), onTap: () => Navigator.pop(ctx, 'group')),
+          if (_s.tabGroups.containsKey(tab.id)) ListTile(leading: const Icon(Icons.folder_off_outlined), title: const Text('Remove from group'), onTap: () => Navigator.pop(ctx, 'ungroup')),
           ListTile(leading: const Icon(Icons.tab_unselected), title: const Text('Close other tabs'), onTap: () => Navigator.pop(ctx, 'others')),
           ListTile(leading: const Icon(Icons.close), title: const Text('Close tab'), onTap: () => Navigator.pop(ctx, 'close')),
         ]),
@@ -10184,6 +10987,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     } else if (choice == 'pin') {
       await GeckoApi.pinTab(id, tab.id, !tab.pinned);
       await _c.loadTabs();
+    } else if (choice == 'group') {
+      await _pickTabGroup(tab);
+    } else if (choice == 'ungroup') {
+      await _s.setTabGroup(tab.id, null);
+      if (mounted) setState(() {});
     } else if (choice == 'others') {
       await _closeOtherTabs(tab.id);
     } else if (choice == 'close') {
@@ -10191,8 +10999,185 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     }
   }
   final ValueNotifier<String> _tabFilter = ValueNotifier<String>('');
+  final ValueNotifier<int> _thumbVersion = ValueNotifier<int>(0);
+  final Map<String, Uint8List> _thumbs = <String, Uint8List>{};
+  Future<void> _loadThumbs() async {
+    final id = _c.activeId;
+    if (id == null) return;
+    for (final t in List<TabInfo>.from(_c.tabs)) {
+      if (t.url.isEmpty || ThreatHeuristics.isBankingHost(t.host)) {
+        _thumbs.remove(t.id);
+        continue;
+      }
+      try {
+        final b = await GeckoApi.tabThumb(id, t.id);
+        if (b != null) _thumbs[t.id] = b;
+      } catch (_) {/* no picture yet */}
+    }
+    _thumbVersion.value++;
+  }
+  List<Widget> _tabSections(BuildContext ctx) {
+    final f = _tabFilter.value;
+    final groupOf = _s.tabGroups;
+    final shown = _c.tabs.where((x) => f.isEmpty || x.label.toLowerCase().contains(f) || x.url.toLowerCase().contains(f)).toList();
+    final plain = <TabInfo>[];
+    final byGroup = <String, List<TabInfo>>{};
+    for (final t in shown) {
+      final g = groupOf[t.id];
+      if (g == null || g.isEmpty) {
+        plain.add(t);
+      } else {
+        byGroup.putIfAbsent(g, () => <TabInfo>[]).add(t);
+      }
+    }
+    Widget grid(List<TabInfo> list) => GridView.count(
+          crossAxisCount: 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+          crossAxisSpacing: 10,
+          mainAxisSpacing: 10,
+          childAspectRatio: 1.18,
+          children: [for (final t in list) _tabCard(ctx, t)],
+        );
+    final names = byGroup.keys.toList()..sort();
+    return [
+      if (plain.isNotEmpty) grid(plain),
+      for (final g in names) ...[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 8, 6),
+          child: Row(children: [
+            Icon(Icons.folder_outlined, size: 16, color: kGreen),
+            const SizedBox(width: 6),
+            Expanded(child: Text('$g · ${byGroup[g]!.length}', style: const TextStyle(fontWeight: FontWeight.w700))),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                unawaited(_closeGroup(byGroup[g]!));
+              },
+              child: const Text('Close group'),
+            ),
+          ]),
+        ),
+        grid(byGroup[g]!),
+      ],
+    ];
+  }
+  Future<void> _closeGroup(List<TabInfo> list) async {
+    final id = _c.activeId;
+    if (id == null) return;
+    for (final t in list) {
+      await GeckoApi.closeTab(id, t.id);
+      await _s.setTabGroup(t.id, null);
+    }
+    await _c.loadTabs();
+    if (_c.tabs.isEmpty && mounted) setState(() => _showHome = true);
+  }
+  Widget _tabCard(BuildContext ctx, TabInfo t) {
+    final thumb = _thumbs[t.id];
+    return Card(
+      color: t.id == _c.selectedTabId ? const Color(0xFF1D3432) : kCard,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () {
+          Navigator.pop(ctx);
+          if (mounted) setState(() => _showHome = false);
+          unawaited(_c.selectTab(t.id));
+        },
+        onLongPress: () {
+          Navigator.pop(ctx);
+          unawaited(_showTabActions(t));
+        },
+        child: Stack(children: [
+          if (thumb != null) Positioned.fill(child: Image.memory(thumb, fit: BoxFit.cover, alignment: Alignment.topCenter, gaplessPlayback: true)),
+          if (thumb != null)
+            const Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87], stops: [0.4, 1.0]),
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 14, 12, 10),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              if (thumb == null) Icon(ThreatHeuristics.isBankingHost(t.host) ? Icons.account_balance : (t.pinned ? Icons.push_pin : Icons.public), color: kGreen, size: 22),
+              const Spacer(),
+              Text(t.label, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 3),
+              Text(t.host, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white70)),
+            ]),
+          ),
+          Positioned(
+            top: 0,
+            right: 0,
+            child: IconButton(
+              tooltip: 'Close tab',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.close, size: 18),
+              onPressed: () => unawaited(_closeWithUndo(t.id)),
+            ),
+          ),
+          if (t.loading)
+            const Positioned(left: 0, right: 0, bottom: 0, child: LinearProgressIndicator(minHeight: 2)),
+        ]),
+      ),
+    );
+  }
+  Future<void> _pickTabGroup(TabInfo tab) async {
+    final existing = _s.tabGroups.values.toSet().toList()..sort();
+    final ctl = TextEditingController();
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add to group'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final g in existing) ListTile(dense: true, contentPadding: EdgeInsets.zero, leading: Icon(Icons.folder_outlined, color: kGreen), title: Text(g), onTap: () => Navigator.pop(ctx, g)),
+          TextField(controller: ctl, decoration: const InputDecoration(hintText: 'New group name'), maxLength: 30),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('Add')),
+        ],
+      ),
+    );
+    ctl.dispose();
+    if (res == null || res.trim().isEmpty) return;
+    await _s.setTabGroup(tab.id, res);
+    if (mounted) setState(() {});
+  }
+  Future<void> _closeWithUndo(String tabId) async {
+    final id = _c.activeId;
+    await _c.closeTab(tabId);
+    if (!mounted || id == null) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('Tab closed'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () async {
+            try {
+              final tid = await GeckoApi.reopenClosed(id, 0);
+              if (tid == null) return;
+              await _c.loadTabs();
+              await _c.selectTab(tid);
+              if (mounted) setState(() => _showHome = false);
+            } on NativeFailure catch (e) {
+              _toast(e.toString());
+            }
+          },
+        ),
+      ));
+  }
   Future<void> _showTabs() async {
     _tabFilter.value = '';
+    final capId = _c.activeId;
+    final capTab = _c.selected;
+    if (capId != null && capTab != null && !_showHome && capTab.url.isNotEmpty && !ThreatHeuristics.isBankingHost(capTab.host)) {
+      unawaited(GeckoApi.captureThumb(capId, capTab.id).timeout(const Duration(milliseconds: 900)).then((_) => _loadThumbs()).catchError((Object _) {/* no picture this time */}));
+    }
+    unawaited(_loadThumbs());
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -10202,7 +11187,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         initialChildSize: 0.68,
         maxChildSize: 0.96,
         builder: (ctx, scroll) => ListenableBuilder(
-          listenable: Listenable.merge([_c, _tabFilter]),
+          listenable: Listenable.merge([_c, _tabFilter, _thumbVersion, _s]),
           builder: (ctx, _) => ListView(controller: scroll, children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
@@ -10242,57 +11227,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
               ),
             if (_c.tabs.isEmpty)
               const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('No open tabs. Create a new tab to start browsing.'))),
-            GridView.count(
-              crossAxisCount: 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 18),
-              crossAxisSpacing: 10,
-              mainAxisSpacing: 10,
-              childAspectRatio: 1.18,
-              children: [
-                for (final t in _c.tabs.where((x) => _tabFilter.value.isEmpty || x.label.toLowerCase().contains(_tabFilter.value) || x.url.toLowerCase().contains(_tabFilter.value)))
-                  Card(
-                    color: t.id == _c.selectedTabId ? const Color(0xFF1D3432) : kCard,
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        if (mounted) setState(() => _showHome = false);
-                        unawaited(_c.selectTab(t.id));
-                      },
-                      onLongPress: () {
-                        Navigator.pop(ctx);
-                        unawaited(_showTabActions(t));
-                      },
-                      child: Stack(children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 14, 12, 10),
-                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Icon(ThreatHeuristics.isBankingHost(t.host) ? Icons.account_balance : (t.pinned ? Icons.push_pin : Icons.public), color: kGreen, size: 22),
-                            const Spacer(),
-                            Text(t.label, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-                            const SizedBox(height: 3),
-                            Text(t.host, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white54)),
-                          ]),
-                        ),
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: IconButton(
-                            tooltip: 'Close tab',
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(Icons.close, size: 18),
-                            onPressed: () => unawaited(_c.closeTab(t.id)),
-                          ),
-                        ),
-                        if (t.loading)
-                          const Positioned(left: 0, right: 0, bottom: 0, child: LinearProgressIndicator(minHeight: 2)),
-                      ]),
-                    ),
-                  ),
-              ],
-            ),
+            ..._tabSections(ctx),
           ]),
         ),
       ),
@@ -10304,6 +11239,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _c.newTab();
       case 'pageTools':
         return _showPageTools();
+      case 'siteSettings':
+        return _siteSettings();
       case 'clearBrowsing':
         return _clearBrowsingData();
       case 'reopenClosed':
@@ -10316,6 +11253,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         return _openBookmarks();
       case 'saveLater':
         return _saveForLater();
+      case 'backup':
+        return _backupMenu();
       case 'readingList':
         return _openReadingList();
       case 'history':
@@ -10522,7 +11461,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             resizeToAvoidBottomInset: true,
             body: SafeArea(
               child: Column(children: [
-                _topBar(a, t),
+                if (!_s.addressAtBottom) _topBar(a, t),
                 if (_c.securityWarning.value != null)
                   Container(
                     width: double.infinity,
@@ -10560,6 +11499,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                     ]),
                   ),
                 Expanded(child: _urlFocus.hasFocus && _sugg.isNotEmpty ? _suggestionList() : _body(a, t)),
+                if (_s.addressAtBottom) _topBar(a, t),
                 _bottomBar(a, t),
               ]),
             ),
@@ -10574,6 +11514,163 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (_showHome) return _homeDashboard(a, t);
     if (t == null) return const Center(child: CircularProgressIndicator());
     return GeckoSurface(identityId: a.id, tabId: t.id);
+  }
+  Future<String?> _askBackupPassword(String title, {bool confirm = false}) async {
+    final a = TextEditingController();
+    final b = TextEditingController();
+    var shown = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => AlertDialog(
+          title: Text(title),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: a, obscureText: !shown, decoration: InputDecoration(labelText: 'Backup password', suffixIcon: IconButton(icon: Icon(shown ? Icons.visibility_off : Icons.visibility), onPressed: () => set(() => shown = !shown)))),
+            if (confirm) TextField(controller: b, obscureText: !shown, decoration: const InputDecoration(labelText: 'Repeat password')),
+            if (confirm) const Padding(padding: EdgeInsets.only(top: 8), child: Text('At least 8 characters. If you lose it, the backup cannot be opened.', style: TextStyle(fontSize: 11))),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
+          ],
+        ),
+      ),
+    );
+    final pw = a.text;
+    final again = b.text;
+    a.dispose();
+    b.dispose();
+    if (ok != true) return null;
+    if (pw.length < 8) {
+      _toast('Use a password of at least 8 characters');
+      return null;
+    }
+    if (confirm && pw != again) {
+      _toast('The two passwords do not match');
+      return null;
+    }
+    return pw;
+  }
+  Future<void> _backupMenu() async {
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: kBar,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const ListTile(title: Text('Backup and restore'), subtitle: Text('Settings, bookmarks, reading list and saved passwords of this identity, in one password-protected file.')),
+          ListTile(leading: const Icon(Icons.upload_file), title: const Text('Create backup'), onTap: () => Navigator.pop(ctx, 'make')),
+          ListTile(leading: const Icon(Icons.download_for_offline_outlined), title: const Text('Restore from backup'), onTap: () => Navigator.pop(ctx, 'restore')),
+        ]),
+      ),
+    );
+    if (pick == 'make') await _makeBackup();
+    if (pick == 'restore') await _restoreBackup();
+  }
+  Future<void> _makeBackup() async {
+    final id = _c.activeId;
+    if (id == null) return;
+    final pw = await _askBackupPassword('Protect the backup', confirm: true);
+    if (pw == null) return;
+    try {
+      await _passwords.ensureLoaded();
+      final data = jsonEncode(<String, Object>{
+        'v': 1,
+        'settings': _s.exportAll(),
+        'bookmarks': [for (final b in await GeckoApi.bookmarks(id)) {'url': (b['url'] ?? '').toString(), 'title': (b['title'] ?? '').toString(), 'folder': (b['folder'] ?? '').toString()}],
+        'reading': [for (final r in await GeckoApi.readingList(id)) {'url': (r['url'] ?? '').toString(), 'title': (r['title'] ?? '').toString()}],
+        'passwords': [for (final p in _passwords.items) {'site': p.site, 'user': p.user, 'password': p.password, 'note': p.note}],
+      });
+      final sealed = await NativeBridge.backupSeal(data, pw);
+      final stamp = DateTime.now().toIso8601String().substring(0, 10);
+      final saved = await NativeBridge.saveTextFile('GhostLeaf-backup-$stamp.glbk', 'application/octet-stream', sealed);
+      _toast(saved ? 'Backup saved' : 'Backup cancelled');
+    } on PlatformException catch (e) {
+      _toast(e.message ?? 'Backup failed');
+    } on NativeFailure catch (e) {
+      _toast(e.toString());
+    }
+  }
+  Future<void> _restoreBackup() async {
+    final id = _c.activeId;
+    if (id == null) return;
+    final text = await NativeBridge.pickTextFile();
+    if (text.trim().isEmpty) return;
+    final pw = await _askBackupPassword('Backup password');
+    if (pw == null) return;
+    try {
+      final plain = await NativeBridge.backupOpen(text, pw);
+      final d = jsonDecode(plain);
+      if (d is! Map) return _toast('The backup file is damaged');
+      final settings = d['settings'];
+      if (settings is Map) await _s.importAll(Map<String, dynamic>.from(settings));
+      final haveB = {for (final b in await GeckoApi.bookmarks(id)) (b['url'] ?? '').toString()};
+      for (final b in (d['bookmarks'] as List? ?? const [])) {
+        if (b is Map && !haveB.contains(b['url'].toString())) await GeckoApi.addBookmark(id, b['url'].toString(), b['title'].toString(), folder: (b['folder'] ?? '').toString());
+      }
+      final haveR = {for (final r in await GeckoApi.readingList(id)) (r['url'] ?? '').toString()};
+      for (final r in (d['reading'] as List? ?? const [])) {
+        if (r is Map && !haveR.contains(r['url'].toString())) await GeckoApi.saveReadingItem(id, r['url'].toString(), r['title'].toString());
+      }
+      await _passwords.ensureLoaded();
+      for (final p in (d['passwords'] as List? ?? const [])) {
+        if (p is! Map) continue;
+        final site = p['site'].toString();
+        final user = p['user'].toString();
+        if (_passwords.items.any((x) => x.site == site && x.user == user)) continue;
+        await _passwords.upsert(PasswordEntry(id: PasswordStore.newId(), site: site, user: user, password: p['password'].toString(), note: (p['note'] ?? '').toString()));
+      }
+      if (mounted) setState(() {});
+      _toast('Backup restored. Restart GhostLeaf to apply every setting.');
+    } on PlatformException catch (e) {
+      _toast(e.message ?? 'Restore failed');
+    } on NativeFailure catch (e) {
+      _toast(e.toString());
+    } on FormatException {
+      _toast('The backup file is damaged');
+    }
+  }
+  Future<void> _addTile() async {
+    final name = TextEditingController();
+    final url = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add quick access site'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: name, decoration: const InputDecoration(labelText: 'Name')),
+          TextField(controller: url, keyboardType: TextInputType.url, decoration: const InputDecoration(labelText: 'Address, for example example.com')),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Add')),
+        ],
+      ),
+    );
+    final n = name.text.trim();
+    var u = url.text.trim();
+    name.dispose();
+    url.dispose();
+    if (ok != true || u.isEmpty) return;
+    if (!u.contains('://')) u = 'https://$u';
+    final parsed = Uri.tryParse(u);
+    if (parsed == null || parsed.scheme != 'https' || parsed.host.isEmpty) return _toast('Only https addresses can be added');
+    await _s.setQuickTiles([..._s.quickTiles, [n.isEmpty ? parsed.host : n, u]]);
+    if (mounted) setState(() {});
+  }
+  Future<void> _removeTile(List<String> tile) async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove ${tile[0]}?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove')),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    await _s.setQuickTiles([for (final t in _s.quickTiles) if (t[1] != tile[1] || t[0] != tile[0]) t]);
+    if (mounted) setState(() {});
   }
   Widget _homeDashboard(IdentityInfo identity, TabInfo? tab) {
     final secure = tab?.secure ?? false;
@@ -10599,13 +11696,12 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         const Text('Quick access', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         const SizedBox(height: 10),
         Wrap(spacing: 10, runSpacing: 10, children: [
-          for (final site in const <(String, String, IconData)>[
-            ('DuckDuckGo', 'https://duckduckgo.com', Icons.search),
-            ('YouTube', 'https://www.youtube.com', Icons.play_circle_outline),
-            ('Wikipedia', 'https://www.wikipedia.org', Icons.menu_book_outlined),
-            ('GitHub', 'https://github.com', Icons.code),
-          ])
-            ActionChip(avatar: Icon(site.$3, size: 18), label: Text(site.$1), onPressed: () => unawaited(_navigateFromHome(site.$2))),
+          for (final site in _s.quickTiles)
+            GestureDetector(
+              onLongPress: () => unawaited(_removeTile(site)),
+              child: ActionChip(avatar: const Icon(Icons.public, size: 18), label: Text(site[0]), onPressed: () => unawaited(_navigateFromHome(site[1]))),
+            ),
+          ActionChip(avatar: const Icon(Icons.add, size: 18), label: const Text('Add'), onPressed: () => unawaited(_addTile())),
         ]),
         if (_s.showLibrary) ...[
           SizedBox(height: gap),
@@ -10643,7 +11739,23 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ],
     );
   }
+  Future<void> _swipeTab(double velocity) async {
+    if (_urlFocus.hasFocus || velocity.abs() < 500 || _c.tabs.length < 2) return;
+    final i = _c.tabs.indexWhere((x) => x.id == _c.selected?.id);
+    if (i < 0) return;
+    final next = (i + (velocity < 0 ? 1 : -1)).clamp(0, _c.tabs.length - 1);
+    if (next == i) return;
+    await _c.selectTab(_c.tabs[next].id);
+    if (mounted) setState(() => _showHome = false);
+  }
   Widget _topBar(IdentityInfo? a, TabInfo? t) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: (d) => unawaited(_swipeTab(d.primaryVelocity ?? 0)),
+      child: _topBarBody(a, t),
+    );
+  }
+  Widget _topBarBody(IdentityInfo? a, TabInfo? t) {
     return Container(
       color: kBar,
       padding: const EdgeInsets.fromLTRB(6, 4, 2, 4),
@@ -10674,13 +11786,16 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
               hintText: 'Search or enter address',
               prefixIcon: Icon(t != null && t.secure ? Icons.lock : Icons.lock_open, size: 16, color: t != null && t.secure ? kGreen : Colors.white38),
               prefixIconConstraints: const BoxConstraints(minWidth: 32),
-              suffixIcon: t == null || _showHome ? IconButton(tooltip: 'Voice search', visualDensity: VisualDensity.compact, icon: const Icon(Icons.mic_none, size: 19), onPressed: a == null || a.isLocked ? null : () async {
+              suffixIcon: t == null || _showHome ? Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(tooltip: 'Scan QR code', visualDensity: VisualDensity.compact, icon: const Icon(Icons.qr_code_scanner, size: 19), onPressed: a == null || a.isLocked ? null : _scanQr),
+                IconButton(tooltip: 'Voice search', visualDensity: VisualDensity.compact, icon: const Icon(Icons.mic_none, size: 19), onPressed: a == null || a.isLocked ? null : () async {
                 final heard = await NativeBridge.voiceSearch();
                 if (heard.trim().isNotEmpty && mounted) {
                   _urlCtl.text = heard.trim();
                   unawaited(_submit(heard.trim()));
                 }
-              }) : IconButton(tooltip: t.loading ? 'Stop loading' : 'Refresh', visualDensity: VisualDensity.compact, icon: Icon(t.loading ? Icons.close : Icons.refresh, size: 19), onPressed: a == null || a.isLocked ? null : () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload)),
+              }),
+              ]) : IconButton(tooltip: t.loading ? 'Stop loading' : 'Refresh', visualDensity: VisualDensity.compact, icon: Icon(t.loading ? Icons.close : Icons.refresh, size: 19), onPressed: a == null || a.isLocked ? null : () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload)),
               border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none),
               contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             ),
@@ -10705,9 +11820,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ),
       padding: const EdgeInsets.only(bottom: 2),
       child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
+        _navItem(Icons.arrow_back, 'Back', false, () => unawaited(_tabAction(GeckoApi.back)), disabled: locked || _showHome || t == null || !t.canBack),
+        _navItem(Icons.arrow_forward, 'Forward', false, () => unawaited(_tabAction(GeckoApi.forward)), disabled: locked || _showHome || t == null || !t.canForward),
         _navItem(Icons.home_outlined, 'Home', _showHome, _home),
-        _navItem(Icons.bookmarks_outlined, 'Bookmarks', false, _openBookmarks, disabled: locked),
-        _navItem(Icons.search, 'Search', false, _focusSearch, disabled: locked),
         _navItem(Icons.tab, 'Tabs ${_c.tabs.length}', false, _showTabs, disabled: locked),
         _navItem(Icons.more_horiz, 'More', false, _showMoreSheet),
       ]),
@@ -12189,6 +13304,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
             ]),
           ),
+          SwitchListTile(title: const Text('Address bar at the bottom'), subtitle: const Text('Easier to reach with one hand.'), value: s.addressAtBottom, onChanged: s.setAddressAtBottom),
           SwitchListTile(title: const Text('Compact layout'), subtitle: const Text('Reduces spacing on the Home screen.'), value: s.compactMode, onChanged: s.setCompactMode),
           _header('Accessibility — app'),
           _dropdown<int>('App text size', s.appFontScale, const {100: 'Normal', 115: 'Large', 130: 'Extra large', 150: 'Maximum'}, s.setAppFontScale,
@@ -12604,6 +13720,13 @@ class BookmarksScreen extends StatefulWidget {
 class _BookmarksScreenState extends State<BookmarksScreen> {
   List<Map<Object?, Object?>>? _rows;
   String? _error;
+  String _q = '';
+  bool _searching = false;
+  bool _hit(Map<Object?, Object?> b) {
+    if (_q.isEmpty) return true;
+    final q = _q.toLowerCase();
+    return (b['title'] ?? '').toString().toLowerCase().contains(q) || (b['url'] ?? '').toString().toLowerCase().contains(q) || (b['folder'] ?? '').toString().toLowerCase().contains(q);
+  }
   void _say(String m) {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
   }
@@ -12618,11 +13741,28 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
       ..writeln('<TITLE>Bookmarks</TITLE>')
       ..writeln('<H1>Bookmarks</H1>')
       ..writeln('<DL><p>');
-    for (final r in rows) {
+    void line(Map<Object?, Object?> r, String pad) {
       final url = (r['url'] ?? '').toString();
       final title = (r['title'] ?? '').toString();
       final secs = (((r['created'] as num?) ?? 0).toInt() ~/ 1000);
-      b.writeln('    <DT><A HREF="${_esc(url)}" ADD_DATE="$secs">${_esc(title.isEmpty ? url : title)}</A>');
+      b.writeln('$pad<DT><A HREF="${_esc(url)}" ADD_DATE="$secs">${_esc(title.isEmpty ? url : title)}</A>');
+    }
+    final folders = <String, List<Map<Object?, Object?>>>{};
+    for (final r in rows) {
+      final f = (r['folder'] ?? '').toString();
+      if (f.isEmpty) {
+        line(r, '    ');
+      } else {
+        folders.putIfAbsent(f, () => <Map<Object?, Object?>>[]).add(r);
+      }
+    }
+    for (final e in folders.entries) {
+      b.writeln('    <DT><H3>${_esc(e.key)}</H3>');
+      b.writeln('    <DL><p>');
+      for (final r in e.value) {
+        line(r, '        ');
+      }
+      b.writeln('    </DL><p>');
     }
     b.writeln('</DL><p>');
     final ok = await NativeBridge.saveTextFile('ghostleaf-bookmarks.html', 'text/html', b.toString());
@@ -12632,16 +13772,26 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
     final text = await NativeBridge.pickTextFile();
     if (text.isEmpty) return _say('No bookmarks were imported');
     final existing = <String>{for (final r in _rows ?? const <Map<Object?, Object?>>[]) (r['url'] ?? '').toString()};
-    final re = RegExp(r'<A\s[^>]*?HREF="([^"]+)"[^>]*>(.*?)</A>', caseSensitive: false, dotAll: true);
+    final re = RegExp(r'<H3[^>]*>(.*?)</H3>|<A\s[^>]*?HREF="([^"]+)"[^>]*>(.*?)</A>|</DL>', caseSensitive: false, dotAll: true);
     var added = 0;
+    var folder = '';
     for (final m in re.allMatches(text)) {
       if (added >= 2000) break;
-      final url = _unesc(m.group(1) ?? '').trim();
+      final whole = (m.group(0) ?? '').toUpperCase();
+      if (whole.startsWith('</DL')) {
+        folder = '';
+        continue;
+      }
+      if (whole.startsWith('<H3')) {
+        folder = _unesc((m.group(1) ?? '').replaceAll(RegExp(r'<[^>]*>'), '')).trim();
+        continue;
+      }
+      final url = _unesc(m.group(2) ?? '').trim();
       final u = Uri.tryParse(url);
       if (u == null || !(u.scheme == 'https' || u.scheme == 'http') || u.host.isEmpty || existing.contains(url)) continue;
-      final title = _unesc((m.group(2) ?? '').replaceAll(RegExp(r'<[^>]*>'), '')).trim();
+      final title = _unesc((m.group(3) ?? '').replaceAll(RegExp(r'<[^>]*>'), '')).trim();
       try {
-        await GeckoApi.addBookmark(widget.identityId, url, title);
+        await GeckoApi.addBookmark(widget.identityId, url, title, folder: folder);
         existing.add(url);
         added++;
       } catch (e) {
@@ -12651,6 +13801,37 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
     }
     await _load();
     _say(added == 0 ? 'No new bookmarks were found in that file' : 'Imported $added bookmarks');
+  }
+  Future<void> _moveBookmark(Map<Object?, Object?> b) async {
+    final names = <String>{for (final r in _rows ?? const <Map<Object?, Object?>>[]) if ((r['folder'] ?? '').toString().isNotEmpty) (r['folder'] ?? '').toString()}.toList()..sort();
+    final ctl = TextEditingController();
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Move to folder'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            ListTile(dense: true, contentPadding: EdgeInsets.zero, leading: const Icon(Icons.bookmark_outline), title: const Text('No folder'), onTap: () => Navigator.pop(ctx, '\u0000')),
+            for (final n in names) ListTile(dense: true, contentPadding: EdgeInsets.zero, leading: Icon(Icons.folder_outlined, color: kGreen), title: Text(n), onTap: () => Navigator.pop(ctx, n)),
+            TextField(controller: ctl, decoration: const InputDecoration(hintText: 'New folder name'), maxLength: 40),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('Move')),
+        ],
+      ),
+    );
+    ctl.dispose();
+    if (res == null) return;
+    final folder = res == '\u0000' ? '' : res.trim();
+    if (res != '\u0000' && folder.isEmpty) return;
+    try {
+      await GeckoApi.setBookmarkFolder(widget.identityId, ((b['id'] as num?) ?? 0).toInt(), folder);
+    } catch (e) {
+      _say(e.toString());
+    }
+    await _load();
   }
   @override
   void initState() {
@@ -12669,7 +13850,14 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
   Widget build(BuildContext context) {
     final rows = _rows;
     return Scaffold(
-      appBar: AppBar(backgroundColor: kBar, title: Text(widget.title), actions: [
+      appBar: AppBar(backgroundColor: kBar, title: _searching
+          ? TextField(autofocus: true, decoration: const InputDecoration(hintText: 'Search bookmarks', border: InputBorder.none), onChanged: (v) => setState(() => _q = v.trim()))
+          : Text(widget.title), actions: [
+        IconButton(
+          tooltip: _searching ? 'Close search' : 'Search',
+          icon: Icon(_searching ? Icons.close : Icons.search),
+          onPressed: () => setState(() { _searching = !_searching; _q = ''; }),
+        ),
         PopupMenuButton<String>(
           onSelected: (v) => unawaited(v == 'export' ? _exportBookmarks() : _importBookmarks()),
           itemBuilder: (_) => const [
@@ -12690,24 +13878,51 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
                             textAlign: TextAlign.center, style: TextStyle(color: Colors.white54)),
                       ),
                     )
-                  : ListView(children: [
-                      for (final b in rows)
-                        ListTile(
-                          title: Text((b['title'] ?? '').toString().isEmpty ? (b['url'] ?? '').toString() : (b['title'] ?? '').toString(), maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text((b['url'] ?? '').toString(), maxLines: 1, overflow: TextOverflow.ellipsis),
-                          onTap: () => Navigator.pop(context, (b['url'] ?? '').toString()),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.delete_outline),
-                            onPressed: () async {
-                              try {
-                                await GeckoApi.removeBookmark(widget.identityId, (b['id'] as num?)?.toInt() ?? 0);
-                              } catch (_) {}
-                              await _load();
-                            },
-                          ),
-                        ),
-                    ]),
+                  : ListView(children: _sections(rows.where(_hit).toList())),
     );
+  }
+  List<Widget> _sections(List<Map<Object?, Object?>> rows) {
+    Widget tile(Map<Object?, Object?> b) => ListTile(
+          title: Text((b['title'] ?? '').toString().isEmpty ? (b['url'] ?? '').toString() : (b['title'] ?? '').toString(), maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text((b['url'] ?? '').toString(), maxLines: 1, overflow: TextOverflow.ellipsis),
+          onTap: () => Navigator.pop(context, (b['url'] ?? '').toString()),
+          trailing: PopupMenuButton<String>(
+            onSelected: (v) async {
+              if (v == 'move') {
+                await _moveBookmark(b);
+              } else {
+                try {
+                  await GeckoApi.removeBookmark(widget.identityId, (b['id'] as num?)?.toInt() ?? 0);
+                } catch (_) {}
+                await _load();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem<String>(value: 'move', child: Text('Move to folder')),
+              PopupMenuItem<String>(value: 'delete', child: Text('Delete')),
+            ],
+          ),
+        );
+    final plain = <Map<Object?, Object?>>[];
+    final folders = <String, List<Map<Object?, Object?>>>{};
+    for (final b in rows) {
+      final f = (b['folder'] ?? '').toString();
+      if (f.isEmpty) {
+        plain.add(b);
+      } else {
+        folders.putIfAbsent(f, () => <Map<Object?, Object?>>[]).add(b);
+      }
+    }
+    final names = folders.keys.toList()..sort();
+    return [
+      for (final n in names)
+        ExpansionTile(
+          leading: Icon(Icons.folder_outlined, color: kGreen),
+          title: Text('$n · ${folders[n]!.length}'),
+          children: [for (final b in folders[n]!) tile(b)],
+        ),
+      for (final b in plain) tile(b),
+    ];
   }
 }
 class ReadingListScreen extends StatefulWidget {
@@ -12720,6 +13935,19 @@ class ReadingListScreen extends StatefulWidget {
 class _ReadingListScreenState extends State<ReadingListScreen> {
   List<Map<Object?, Object?>>? _rows;
   String? _error;
+  Set<String> _offline = <String>{};
+  Future<void> _open(String url, String title) async {
+    final saved = _offline.contains(url) ? await OfflineArticles.load(widget.identityId, url) : null;
+    if (saved == null || !mounted) {
+      if (mounted) Navigator.pop(context, url);
+      return;
+    }
+    final blocks = <ReaderBlock>[
+      for (final b in (saved['b'] as List? ?? const []))
+        if (b is List && b.length >= 2) ReaderBlock(b[0].toString(), b[1].toString()),
+    ];
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ReaderScreen(title: (saved['t'] ?? title).toString(), blocks: blocks)));
+  }
   @override
   void initState() {
     super.initState();
@@ -12728,7 +13956,8 @@ class _ReadingListScreenState extends State<ReadingListScreen> {
   Future<void> _load() async {
     try {
       final rows = await GeckoApi.readingList(widget.identityId);
-      if (mounted) setState(() { _rows = rows; _error = null; });
+      final off = await OfflineArticles.urls(widget.identityId);
+      if (mounted) setState(() { _rows = rows; _offline = off; _error = null; });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     }
@@ -12756,13 +13985,15 @@ class _ReadingListScreenState extends State<ReadingListScreen> {
                             ? (item['url'] ?? '').toString()
                             : (item['title'] ?? '').toString(),
                             maxLines: 2, overflow: TextOverflow.ellipsis),
-                          subtitle: Text((item['url'] ?? '').toString(),
+                          subtitle: Text((_offline.contains((item['url'] ?? '').toString()) ? 'Readable offline · ' : '') + (item['url'] ?? '').toString(),
                             maxLines: 1, overflow: TextOverflow.ellipsis),
-                          onTap: () => Navigator.pop(context, (item['url'] ?? '').toString()),
+                          onTap: () => unawaited(_open((item['url'] ?? '').toString(), (item['title'] ?? '').toString())),
+                          onLongPress: () => Navigator.pop(context, (item['url'] ?? '').toString()),
                           trailing: IconButton(
                             tooltip: 'Remove from Reading List',
                             icon: const Icon(Icons.delete_outline),
                             onPressed: () async {
+                              await OfflineArticles.remove(widget.identityId, (item['url'] ?? '').toString());
                               await GeckoApi.removeReadingItem(widget.identityId, (item['id'] as num?)?.toInt() ?? 0);
                               await _load();
                             },
@@ -12782,6 +14013,8 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   List<Map<Object?, Object?>>? _rows;
   String? _error;
+  String _q = '';
+  bool _searching = false;
   @override
   void initState() {
     super.initState();
@@ -12801,8 +14034,15 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: kBar,
-        title: Text(widget.title),
+        title: _searching
+            ? TextField(autofocus: true, decoration: const InputDecoration(hintText: 'Search history', border: InputBorder.none), onChanged: (v) => setState(() => _q = v.trim().toLowerCase()))
+            : Text(widget.title),
         actions: [
+          IconButton(
+            tooltip: _searching ? 'Close search' : 'Search',
+            icon: Icon(_searching ? Icons.close : Icons.search),
+            onPressed: () => setState(() { _searching = !_searching; _q = ''; }),
+          ),
           IconButton(
             icon: const Icon(Icons.delete_sweep),
             tooltip: 'Clear history',
@@ -12822,7 +14062,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
               : rows.isEmpty
                   ? const Center(child: Text('No history.', style: TextStyle(color: Colors.white54)))
                   : ListView(children: [
-                      for (final h in rows)
+                      for (final h in rows.where((x) => _q.isEmpty || (x['title'] ?? '').toString().toLowerCase().contains(_q) || (x['url'] ?? '').toString().toLowerCase().contains(_q)))
                         ListTile(
                           dense: true,
                           title: Text((h['title'] ?? '').toString().isEmpty ? (h['url'] ?? '').toString() : (h['title'] ?? '').toString(), maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -12854,11 +14094,15 @@ class _PasswordsScreenState extends State<PasswordsScreen> {
       ..showSnackBar(SnackBar(content: Text(m)));
   }
   Future<void> _copy(String value, String what) async {
-    await Clipboard.setData(ClipboardData(text: value));
-    _clipTimer?.cancel();
-    _clipTimer = Timer(const Duration(seconds: 30), () {
-      unawaited(Clipboard.setData(const ClipboardData(text: '')));
-    });
+    try {
+      await NativeBridge.copySensitive(value, seconds: 30);
+    } catch (_) {
+      await Clipboard.setData(ClipboardData(text: value));
+      _clipTimer?.cancel();
+      _clipTimer = Timer(const Duration(seconds: 30), () {
+        unawaited(Clipboard.setData(const ClipboardData(text: '')));
+      });
+    }
     _toast('$what copied. Clipboard clears in 30 seconds.');
   }
   Future<void> _edit(PasswordEntry? existing) async {
@@ -13268,6 +14512,20 @@ void main() {
   });
 }
 GHOSTLEAF_EOF
+cat > android/app/proguard-rules.pro <<'GHOSTLEAF_EOF'
+# GhostLeaf release keep rules
+-keep class org.mozilla.geckoview.** { *; }
+-keep class org.mozilla.gecko.** { *; }
+-keep class org.mozilla.thirdparty.** { *; }
+-keepclassmembers class * { @org.mozilla.gecko.annotation.WrapForJNI *; }
+-keep class io.flutter.** { *; }
+-keep class com.ghostleaf.** { *; }
+-keep class com.google.zxing.** { *; }
+-keep class androidx.camera.** { *; }
+-dontwarn org.mozilla.**
+-dontwarn com.google.android.play.core.**
+-dontwarn io.flutter.embedding.engine.deferredcomponents.**
+GHOSTLEAF_EOF
 cat >> android/build.gradle.kts <<'GHOSTLEAF_EOF'
 allprojects {
     repositories {
@@ -13288,8 +14546,9 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }
@@ -13298,6 +14557,10 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.fragment:fragment:1.8.5")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
 }
 GHOSTLEAF_EOF
