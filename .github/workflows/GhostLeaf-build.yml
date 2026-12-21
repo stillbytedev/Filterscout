@@ -458,6 +458,18 @@ jobs:
           assert.equal(hit(1, tracker, 'font', 'https://blog-d.example/'), false, 'fonts are never blocked by learning');
           assert.equal(hit(1, 'https://www.tracker-fixture.net/', 'main_frame', undefined), false, 'visiting the tracker itself is allowed');
           assert.equal(hit(1, tracker, 'image', 'https://www.tracker-fixture.net/'), false, 'first-party use is allowed');
+          // Behaviour signals: no cookie needed
+          const strongUrl = 'https://metrics.signal-fixture.net/collect?id=1';
+          assert.equal(hit(5, strongUrl, 'image', 'https://site-one.example/'), false, 'one site is not enough for a strong signal');
+          assert.equal(hit(5, strongUrl, 'image', 'https://site-two.example/'), false, 'the second sighting is still allowed');
+          assert.equal(hit(5, strongUrl, 'image', 'https://site-three.example/'), true, 'strong ad or tracker name on 2 sites is learned');
+          const weakUrl = 'https://events.quiet-fixture.net/e';
+          for (const o of ['https://w-one.example/', 'https://w-two.example/']) assert.equal(hit(5, weakUrl, 'ping', o), false, 'weak signal needs 3 sites');
+          hit(5, weakUrl, 'ping', 'https://w-three.example/');
+          assert.equal(hit(5, weakUrl, 'ping', 'https://w-four.example/'), true, 'a beacon seen on 3 sites is learned');
+          const plain = 'https://img.photoshare-fixture.net/photos/cat.jpg';
+          for (const o of ['https://p1.example/', 'https://p2.example/', 'https://p3.example/', 'https://p4.example/', 'https://p5.example/']) hit(5, plain, 'image', o);
+          assert.equal(hit(5, plain, 'image', 'https://p6.example/'), false, 'ordinary third-party images are never learned');
           send(2, { cmd: 'ghostleaf-tab-config', config: { categories: { learned: false } } });
           assert.equal(hit(2, tracker, 'image', 'https://blog-d.example/'), false, 'learning can be switched off per identity');
           send(3, { cmd: 'ghostleaf-tab-config', config: { allow: ['tracker-fixture.net'] } });
