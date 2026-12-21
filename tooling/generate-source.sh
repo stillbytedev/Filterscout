@@ -2637,7 +2637,8 @@ function learnBySignal(details, host, site, originSite) {
     let parsed;
     try { parsed = new URL(details.url); } catch (_) { return; }
     const path = parsed.pathname.toLowerCase();
-    const strong = SIG_STRONG_HOST.test(host) || SIG_STRONG_PATH.test(path);
+    const strongHost = SIG_STRONG_HOST.test(host);
+    const strong = strongHost || SIG_STRONG_PATH.test(path);
     let weak = details.type === 'ping' || details.type === 'beacon' || (SIG_WEAK_PATH.test(path) && parsed.search.length > 40);
     if (!weak && details.type === 'image' && /\.(?:gif|png|jpg|webp)$|^[^.]*$/.test(path) && parsed.search.length >= 80) weak = true;
     if (!strong && !weak) return;
@@ -2648,7 +2649,7 @@ function learnBySignal(details, host, site, originSite) {
       signalSeen.set(site, seen);
     }
     if (seen.sites.size < LEARN_MAX_SITES) seen.sites.add(originSite);
-    if (strong) seen.strong = true;
+    if (strongHost) seen.strong = true;
     if (seen.sites.size >= (seen.strong ? 2 : 3)) {
       learnedSites.add(site);
       signalSeen.delete(site);
@@ -3112,9 +3113,21 @@ internal object CrashDiagnostics {
     private const val MAX_BYTES = 65536L
     @Volatile private var appContext: Context? = null
     fun init(ctx: Context) { appContext = ctx.applicationContext; record("process_start") }
+    /** Where it failed: class, method and line of the top frames (no messages, so no addresses or personal data). */
+    private fun frames(error: Throwable): String {
+        return try {
+            var root: Throwable = error
+            var guard = 0
+            while (root.cause != null && root.cause !== root && guard++ < 6) root = root.cause!!
+            val own = root.stackTrace.filter { it.className.startsWith("com.ghostleaf") }.take(5)
+            val pick = if (own.isNotEmpty()) own else root.stackTrace.take(3)
+            val head = if (root !== error) " cause=" + root.javaClass.simpleName else ""
+            head + " at=" + pick.joinToString("|") { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber }
+        } catch (e: Exception) { "" }
+    }
     @Synchronized fun record(event: String, error: Throwable? = null) {
         val ctx = appContext ?: return
-        val suffix = if (error == null) "" else " exception=" + error.javaClass.simpleName
+        val suffix = if (error == null) "" else " exception=" + error.javaClass.simpleName + frames(error)
         val line = System.currentTimeMillis().toString() + " " + event + suffix + "\n"
         try {
             val file = File(ctx.filesDir, FILE_NAME)
@@ -3519,7 +3532,7 @@ class GeckoPlatformView(
                             if (!pulling) {
                                 if (dy < -touchSlop || (kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > dy)) {
                                     pullCandidate = false // scrolling up or sideways
-                                } else if (dy > touchSlop * 2f && dy > kotlin.math.abs(dx) && event.eventTime - event.downTime >= 70L && tabs.isAtTop(identityId, tabId) && !tabs.inInnerScroll(identityId, tabId)) {
+                                } else if (dy > touchSlop * 2f && dy > kotlin.math.abs(dx) && event.eventTime - event.downTime >= 70L && (tabs.innerAcked(identityId, tabId) || event.eventTime - event.downTime >= 250L) && tabs.isAtTop(identityId, tabId) && !tabs.inInnerScroll(identityId, tabId)) {
                                     pulling = true
                                     startY = event.y
                                     v.parent?.requestDisallowInterceptTouchEvent(true)
@@ -5209,10 +5222,19 @@ class MainActivity : FlutterFragmentActivity() {
         c.updateAAD("GLBK1".toByteArray())
         return try { String(c.doFinal(raw, 28, raw.size - 28), Charsets.UTF_8) } catch (e: Exception) { throw IllegalArgumentException("Wrong password, or the backup file is damaged") }
     }
+    private fun wipeClipboard() {
+        try {
+            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            if (android.os.Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+        } catch (e: Exception) { /* nothing to clear */ }
+        getSharedPreferences("gl_native", MODE_PRIVATE).edit().putBoolean("clipPending", false).apply()
+    }
     private var clipClear: Runnable? = null
     private var pendingExportResult: MethodChannel.Result? = null
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashDiagnostics.init(this)
+        // A copied password may have outlived a killed process: clear it on the next start.
+        if (getSharedPreferences("gl_native", MODE_PRIVATE).getBoolean("clipPending", false)) wipeClipboard()
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             CrashDiagnostics.record("uncaught_exception_thread_" + thread.name, error)
@@ -5471,6 +5493,11 @@ class MainActivity : FlutterFragmentActivity() {
                 result.success(u)
             }
             "readDiagnostics" -> result.success(CrashDiagnostics.read(this))
+            "shareText" -> {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, call.argument<String>("text") ?: "")
+                startActivity(Intent.createChooser(send, "Share diagnostic log"))
+                result.success(true)
+            }
             "availableSpace" -> result.success(android.os.StatFs(cacheDir.absolutePath).availableBytes)
             "setScreenshotProtection" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: true
@@ -5508,6 +5535,7 @@ class MainActivity : FlutterFragmentActivity() {
                 vault.readEntry(call.argument<String>("id") ?: "", call.argument<Int>("max") ?: 0)
             }
             "vaultExport" -> startExport(call.argument<String>("id") ?: "", result)
+            "openWith" -> async(result) { openWith(call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "") }
             "vaultSaveToDevice" -> async(result) { saveToDevice(call.argument<String>("id") ?: "") }
             "defaultBrowser" -> requestDefaultBrowser(result)
             "backupSeal" -> async(result) { backupSeal(call.argument<String>("text") ?: "", call.argument<String>("password") ?: "") }
@@ -5519,12 +5547,9 @@ class MainActivity : FlutterFragmentActivity() {
                 val clip = android.content.ClipData.newPlainText("", text)
                 clip.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
                 cm.setPrimaryClip(clip)
+                getSharedPreferences("gl_native", MODE_PRIVATE).edit().putBoolean("clipPending", true).apply()
                 clipClear?.let { Io.main.removeCallbacks(it) }
-                val job = Runnable {
-                    try {
-                        if (android.os.Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
-                    } catch (e: Exception) { }
-                }
+                val job = Runnable { wipeClipboard() }
                 clipClear = job
                 Io.main.postDelayed(job, secs * 1000L)
                 result.success(true)
@@ -5576,7 +5601,14 @@ class MainActivity : FlutterFragmentActivity() {
             try { contentResolver.delete(uri, null, null) } catch (_: Exception) { }
             throw e
         }
-        return dir + "/GhostLeaf"
+        return dir + "/GhostLeaf\n" + uri.toString() + "\n" + mime
+    }
+    private fun openWith(uriText: String, mime: String): Boolean {
+        val uri = Uri.parse(uriText)
+        if (uri.scheme != "content" || uri.authority != "media") throw IllegalArgumentException("Only files GhostLeaf saved can be opened this way")
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, if (mime.isEmpty()) "*/*" else mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(view, "Open with"))
+        return true
     }
     private var voiceResult: MethodChannel.Result? = null
     private fun startVoice(result: MethodChannel.Result) {
@@ -5773,6 +5805,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
     override fun onDestroy() {
+        if (isFinishing && clipClear != null) wipeClipboard()
         core?.onDestroy(isFinishing)
         worker.shutdown()
         super.onDestroy()
@@ -5860,6 +5893,9 @@ class TabRecord(val id: String, val identityId: String) {
     var state = ""
     @Volatile var scrollY = 0f
     @Volatile var innerScroll = false
+    @Volatile var innerAck = false
+    @Volatile var scrollAcc = 0f
+    @Volatile var scrollDir = "up"
     @Volatile var pageMedia = false
     @Volatile var sessionMedia = false
     @Volatile var mediaCtl: MediaSession? = null
@@ -5934,7 +5970,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }, "ghostleaf")
     }
     private fun fromPage(tab: TabRecord, m: JSONObject) {
-        if (m.optString("cmd") == "inner") { tab.innerScroll = m.optBoolean("v", false); return }
+        if (m.optString("cmd") == "inner") { tab.innerScroll = m.optBoolean("v", false); tab.innerAck = true; return }
         if (m.optString("cmd") == "media") { tab.pageMedia = m.optBoolean("v", false); Io.ui { syncMedia(tab) }; return }
         val rid = m.optString("rid")
         val cb = tab.waiting.remove(rid) ?: return
@@ -6283,7 +6319,14 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }
         s.compositorScrollDelegate = object : GeckoSession.CompositorScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, update: GeckoSession.ScrollPositionUpdate) {
+                val delta = update.scrollY - tab.scrollY
                 tab.scrollY = update.scrollY
+                tab.scrollAcc = if ((delta > 0f) == (tab.scrollAcc > 0f)) tab.scrollAcc + delta else delta
+                val dir = if (update.scrollY <= 1f || tab.scrollAcc < -40f) "up" else if (tab.scrollAcc > 60f) "down" else null
+                if (dir != null && dir != tab.scrollDir) {
+                    tab.scrollDir = dir
+                    EventHub.emit("scrollDir", mapOf("identityId" to tab.identityId, "tabId" to tab.id, "dir" to dir))
+                }
             }
         }
         s.contentDelegate = object : GeckoSession.ContentDelegate {
@@ -6469,16 +6512,40 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         }
         try {
             val intent = android.content.Intent(act, MediaPlaybackService::class.java)
-            if (playingTabs.isNotEmpty()) act.startForegroundService(intent) else act.stopService(intent)
+            val held = pausedFrom?.let { tabs[it]?.mediaCtl }
+            if (playingTabs.isNotEmpty()) {
+                pausedFrom = null
+                act.startForegroundService(intent.putExtra("paused", false))
+            } else if (held != null) {
+                act.startForegroundService(intent.putExtra("paused", true))
+            } else {
+                pausedFrom = null
+                act.stopService(intent)
+            }
         } catch (e: Exception) {
             android.util.Log.w("GhostLeaf", "Background playback service could not change state: " + e.javaClass.simpleName)
         }
     }
     /** Pause or stop buttons of the playback notification. */
+    @Volatile private var pausedFrom: String? = null
     fun mediaControl(action: String) {
+        if (action == "play") {
+            val id = pausedFrom ?: return
+            pausedFrom = null
+            try { tabs[id]?.mediaCtl?.play() } catch (e: Exception) { }
+            return
+        }
+        val wasPaused = pausedFrom
+        if (action == "stop") pausedFrom = null
         for (id in playingTabs.toList()) {
             val ctl = tabs[id]?.mediaCtl ?: continue
+            if (action != "stop") pausedFrom = id
             try { if (action == "stop") ctl.stop() else ctl.pause() } catch (e: Exception) { }
+        }
+        if (action == "stop") {
+            // Stop while already paused: nothing is playing, so the notification goes away.
+            if (wasPaused != null) { try { tabs[wasPaused]?.mediaCtl?.stop() } catch (e: Exception) { } }
+            mediaPlaying("", false)
         }
     }
     private var askedNotifications = false
@@ -6601,7 +6668,8 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     fun isAtTop(identityId: String, tabId: String): Boolean =
         owned(identityId, tabId).scrollY <= 0.5f
     fun inInnerScroll(identityId: String, tabId: String): Boolean = owned(identityId, tabId).innerScroll
-    fun clearInnerScroll(identityId: String, tabId: String) { owned(identityId, tabId).innerScroll = false }
+    fun clearInnerScroll(identityId: String, tabId: String) { val t = owned(identityId, tabId); t.innerScroll = false; t.innerAck = false }
+    fun innerAcked(identityId: String, tabId: String): Boolean = owned(identityId, tabId).innerAck
     fun isLoading(identityId: String, tabId: String): Boolean =
         owned(identityId, tabId).loading
     /** Native GeckoView long-press menu for links, images and media. */
@@ -7279,6 +7347,7 @@ object MediaBus {
 }
 class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
+    private var paused = false
     private fun action(name: String, label: String): Notification.Action {
         val pi = PendingIntent.getService(
             this, name.hashCode(), Intent(this, MediaPlaybackService::class.java).setAction(name),
@@ -7288,8 +7357,16 @@ class MediaPlaybackService : Service() {
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val act = intent?.action
-        if (act == "gl.pause" || act == "gl.stop") {
-            Io.ui { MediaBus.handler?.invoke(if (act == "gl.stop") "stop" else "pause") }
+        if (intent != null && intent.hasExtra("paused")) paused = intent.getBooleanExtra("paused", false)
+        if (act == "gl.pause" || act == "gl.stop" || act == "gl.play") {
+            val h = MediaBus.handler
+            if (h == null) {
+                // The app was restarted and nothing is playing any more: drop the stale notification.
+                stopForeground(true)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            Io.ui { h(if (act == "gl.stop") "stop" else if (act == "gl.play") "play" else "pause") }
         }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("media", "Media playback", NotificationManager.IMPORTANCE_LOW))
@@ -7299,8 +7376,8 @@ class MediaPlaybackService : Service() {
         )
         val note = Notification.Builder(this, "media")
             .setContentTitle("GhostLeaf")
-            .setContentText("Playing media")
-            .addAction(action("gl.pause", "Pause"))
+            .setContentText(if (paused) "Paused" else "Playing media")
+            .addAction(if (paused) action("gl.play", "Play") else action("gl.pause", "Pause"))
             .addAction(action("gl.stop", "Stop"))
             .setSmallIcon(applicationInfo.icon)
             .setContentIntent(open)
@@ -9487,6 +9564,10 @@ class IdentityController extends ChangeNotifier {
   final ValueNotifier<Map<Object?, Object?>?> redirectWarning = ValueNotifier<Map<Object?, Object?>?>(null);
   final ValueNotifier<String?> securityWarning = ValueNotifier<String?>(null);
   final ValueNotifier<String?> toast = ValueNotifier<String?>(null);
+  /// Page-load progress ticks: only the thin progress bar listens, so the rest of the screen is not rebuilt every tick.
+  final ValueNotifier<int> progressTick = ValueNotifier<int>(0);
+  /// True while the page is being scrolled down, so the bars can slide away.
+  final ValueNotifier<bool> scrollingDown = ValueNotifier<bool>(false);
   IdentityInfo? get active {
     for (final i in identities) {
       if (i.id == activeId) return i;
@@ -9695,10 +9776,16 @@ class IdentityController extends ChangeNotifier {
         if (t.identityId != activeId) return;
         final k = tabs.indexWhere((x) => x.id == t.id);
         if (k >= 0) {
+          final old = tabs[k];
+          final onlyProgress = old.loading && t.loading && old.progress != t.progress && old.url == t.url && old.title == t.title && old.pinned == t.pinned && old.canBack == t.canBack && old.canForward == t.canForward && old.secure == t.secure && old.blocked == t.blocked;
           final list = List<TabInfo>.of(tabs);
           list[k] = t;
           tabs = list;
-          notifyListeners();
+          if (onlyProgress) {
+            progressTick.value = t.progress;
+          } else {
+            notifyListeners();
+          }
         }
         break;
       case 'tabList':
@@ -9712,6 +9799,9 @@ class IdentityController extends ChangeNotifier {
         break;
       case 'blocked':
         stats.bump(blocked: 1);
+        break;
+      case 'scrollDir':
+        if ((e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) scrollingDown.value = e['dir'] == 'down';
         break;
       case 'fullscreen':
         if ((e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) fullscreen.value = e['on'] == true;
@@ -9779,6 +9869,8 @@ class IdentityController extends ChangeNotifier {
     fullscreen.dispose();
     securityWarning.dispose();
     toast.dispose();
+    progressTick.dispose();
+    scrollingDown.dispose();
     super.dispose();
   }
 }
@@ -9868,6 +9960,9 @@ class NativeBridge {
   }
   static Future<int> availableSpace() async =>
       await _ch.invokeMethod<int>('availableSpace') ?? 0;
+  static Future<void> shareText(String text) async {
+    await _ch.invokeMethod<bool>('shareText', <String, dynamic>{'text': text});
+  }
   static Future<String> readDiagnostics() async =>
       await _ch.invokeMethod<String>('readDiagnostics') ?? 'No diagnostic data returned.';
   static Future<void> setScreenshotProtection(bool enabled) async {
@@ -9951,6 +10046,8 @@ class NativeBridge {
       return 'failed';
     }
   }
+  static Future<bool> openWith(String uri, String mime) async =>
+      await _ch.invokeMethod<bool>('openWith', <String, dynamic>{'uri': uri, 'mime': mime}) ?? false;
   static Future<String> vaultSaveToDevice(String id) async =>
       await _ch.invokeMethod<String>('vaultSaveToDevice', <String, dynamic>{'id': id}) ?? '';
   static Future<void> openNetworkSettings() async {
@@ -10222,27 +10319,39 @@ class AppSettings extends ChangeNotifier {
   Future<void> setThemeMode(String v) => _set('themeMode', v);
   int get accentColor => _p.getInt('accentColor') ?? 0;
   Future<void> setAccentColor(int v) => _set('accentColor', v);
+  // Only appearance and convenience settings travel in a backup. Security switches (app lock, safe browsing,
+  // WebRTC, Tor, DNS, integrity and the like) are never exported or restored, so a backup cannot weaken the browser.
+  static const Set<String> _backupBool = {'hideBarsOnScroll', 'addressAtBottom', 'allowAutoplay', 'compactMode', 'cosmeticCleanup', 'restoreSession', 'searchSuggestions', 'showLibrary', 'showRecentlyVisited', 'webForceDark', 'webHighContrast'};
+  static const Set<String> _backupString = {'homepage', 'quickTiles', 'siteSettings', 'tabGroups', 'themeMode', 'searchEngine'};
+  static const Set<String> _backupNumber = {'appFontScale', 'pageTextZoom', 'webTextScale', 'accentColor', 'appTextColor', 'webBackgroundColor', 'webTextColor'};
   Map<String, Object> exportAll() {
     final out = <String, Object>{};
     for (final k in _p.getKeys()) {
       final v = _p.get(k);
-      if (v is bool || v is int || v is String) out[k] = v!;
+      if (v == null) continue;
+      if ((_backupBool.contains(k) && v is bool) || (_backupString.contains(k) && v is String) || (_backupNumber.contains(k) && (v is int || v is double))) out[k] = v;
     }
     return out;
   }
   Future<void> importAll(Map<String, dynamic> m) async {
     for (final e in m.entries) {
+      final k = e.key;
       final v = e.value;
-      if (v is bool) {
-        await _p.setBool(e.key, v);
-      } else if (v is int) {
-        await _p.setInt(e.key, v);
-      } else if (v is String) {
-        await _p.setString(e.key, v);
+      if (_backupBool.contains(k) && v is bool) {
+        await _p.setBool(k, v);
+      } else if (_backupString.contains(k) && v is String && v.length <= 20000) {
+        if (k == 'homepage' && v.isNotEmpty && !v.startsWith('https://')) continue;
+        await _p.setString(k, v);
+      } else if (_backupNumber.contains(k) && v is int) {
+        await _p.setInt(k, v);
+      } else if (_backupNumber.contains(k) && v is double && v.isFinite) {
+        await _p.setDouble(k, v);
       }
     }
     notifyListeners();
   }
+  bool get hideBarsOnScroll => _p.getBool('hideBarsOnScroll') ?? false;
+  Future<void> setHideBarsOnScroll(bool v) => _set('hideBarsOnScroll', v);
   bool get addressAtBottom => _p.getBool('addressAtBottom') ?? false;
   Future<void> setAddressAtBottom(bool v) => _set('addressAtBottom', v);
   List<List<String>> get quickTiles {
@@ -10445,6 +10554,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _c.addListener(_syncUrl);
+    _c.scrollingDown.addListener(_onScrollDir);
     _s.addListener(_onSettingsChanged);
     _c.downloadOffer.addListener(_onOffer);
     _c.incomingUrl.addListener(_onIncomingUrl);
@@ -10459,6 +10569,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _c.removeListener(_syncUrl);
+    _c.scrollingDown.removeListener(_onScrollDir);
     _s.removeListener(_onSettingsChanged);
     _c.downloadOffer.removeListener(_onOffer);
     _c.incomingUrl.removeListener(_onIncomingUrl);
@@ -10614,6 +10725,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       final key = '${cur.id}|${cur.host}';
       if (key != _siteKey) {
         _siteKey = key;
+        _c.scrollingDown.value = false;
         unawaited(_applySite(cur));
       }
     }
@@ -10720,6 +10832,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   }
   List<_Suggestion> _sugg = const <_Suggestion>[];
   Timer? _suggTimer;
+  void _onScrollDir() {
+    if (mounted && _s.hideBarsOnScroll) setState(() {});
+  }
   void _onUrlFocus() {
     if (!_urlFocus.hasFocus) _sugg = const <_Suggestion>[];
     if (mounted) setState(() {});
@@ -12075,7 +12190,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             resizeToAvoidBottomInset: true,
             body: SafeArea(
               child: Column(children: [
-                if (!_s.addressAtBottom) _topBar(a, t),
+                if (!_s.addressAtBottom) _hideable(_topBar(a, t)),
                 if (_c.securityWarning.value != null)
                   Container(
                     width: double.infinity,
@@ -12099,7 +12214,15 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                       Expanded(child: Text('BANKING-ONLY MODE ACTIVE · Only approved financial sites can open', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700))),
                     ]),
                   ),
-                if (t != null && t.loading) LinearProgressIndicator(value: t.progress > 0 ? t.progress / 100 : null, minHeight: 2, color: kGreen),
+                if (t != null && t.loading)
+                  ValueListenableBuilder<int>(
+                    valueListenable: _c.progressTick,
+                    builder: (ctx, _, __) {
+                      final cur = _c.tabs.where((x) => x.id == t.id).toList();
+                      final p = cur.isEmpty ? t.progress : cur.first.progress;
+                      return LinearProgressIndicator(value: p > 0 ? p / 100 : null, minHeight: 2, color: kGreen);
+                    },
+                  ),
                 if (verdict.suspicious)
                   Container(
                     width: double.infinity,
@@ -12113,8 +12236,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                     ]),
                   ),
                 Expanded(child: _urlFocus.hasFocus && _sugg.isNotEmpty ? _suggestionList() : _body(a, t)),
-                if (_s.addressAtBottom) _topBar(a, t),
-                _bottomBar(a, t),
+                if (_s.addressAtBottom) _hideable(_topBar(a, t)),
+                _hideable(_bottomBar(a, t)),
               ]),
             ),
           ),
@@ -12171,7 +12294,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       backgroundColor: kBar,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const ListTile(title: Text('Backup and restore'), subtitle: Text('Settings, bookmarks, reading list and saved passwords of this identity, in one password-protected file.')),
+          const ListTile(title: Text('Backup and restore'), subtitle: Text('Appearance settings, saved passwords, and the bookmarks and reading list of every unlocked identity, in one password-protected file.')),
           ListTile(leading: const Icon(Icons.upload_file), title: const Text('Create backup'), onTap: () => Navigator.pop(ctx, 'make')),
           ListTile(leading: const Icon(Icons.download_for_offline_outlined), title: const Text('Restore from backup'), onTap: () => Navigator.pop(ctx, 'restore')),
         ]),
@@ -12187,17 +12310,30 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (pw == null) return;
     try {
       await _passwords.ensureLoaded();
+      final people = <Map<String, Object>>[];
+      var skipped = 0;
+      for (final who in _c.identities.where((x) => !x.temporary)) {
+        try {
+          people.add({
+            'name': who.name,
+            'color': who.color,
+            'bookmarks': [for (final b in await GeckoApi.bookmarks(who.id)) {'url': (b['url'] ?? '').toString(), 'title': (b['title'] ?? '').toString(), 'folder': (b['folder'] ?? '').toString()}],
+            'reading': [for (final r in await GeckoApi.readingList(who.id)) {'url': (r['url'] ?? '').toString(), 'title': (r['title'] ?? '').toString()}],
+          });
+        } on NativeFailure {
+          skipped++; // a locked identity cannot be read until it is unlocked
+        }
+      }
       final data = jsonEncode(<String, Object>{
-        'v': 1,
+        'v': 2,
         'settings': _s.exportAll(),
-        'bookmarks': [for (final b in await GeckoApi.bookmarks(id)) {'url': (b['url'] ?? '').toString(), 'title': (b['title'] ?? '').toString(), 'folder': (b['folder'] ?? '').toString()}],
-        'reading': [for (final r in await GeckoApi.readingList(id)) {'url': (r['url'] ?? '').toString(), 'title': (r['title'] ?? '').toString()}],
+        'identities': people,
         'passwords': [for (final p in _passwords.items) {'site': p.site, 'user': p.user, 'password': p.password, 'note': p.note}],
       });
       final sealed = await NativeBridge.backupSeal(data, pw);
       final stamp = DateTime.now().toIso8601String().substring(0, 10);
       final saved = await NativeBridge.saveTextFile('GhostLeaf-backup-$stamp.glbk', 'application/octet-stream', sealed);
-      _toast(saved ? 'Backup saved' : 'Backup cancelled');
+      _toast(saved ? (skipped > 0 ? 'Backup saved. $skipped locked identities were left out. Unlock them and back up again to include them.' : 'Backup saved') : 'Backup cancelled');
     } on PlatformException catch (e) {
       _toast(e.message ?? 'Backup failed');
     } on NativeFailure catch (e) {
@@ -12217,13 +12353,32 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       if (d is! Map) return _toast('The backup file is damaged');
       final settings = d['settings'];
       if (settings is Map) await _s.importAll(Map<String, dynamic>.from(settings));
-      final haveB = {for (final b in await GeckoApi.bookmarks(id)) (b['url'] ?? '').toString()};
-      for (final b in (d['bookmarks'] as List? ?? const [])) {
-        if (b is Map && !haveB.contains(b['url'].toString())) await GeckoApi.addBookmark(id, b['url'].toString(), b['title'].toString(), folder: (b['folder'] ?? '').toString());
+      Future<void> restoreInto(String target, List<dynamic> marks, List<dynamic> reads) async {
+        final haveB = {for (final b in await GeckoApi.bookmarks(target)) (b['url'] ?? '').toString()};
+        for (final b in marks) {
+          if (b is Map && !haveB.contains(b['url'].toString())) await GeckoApi.addBookmark(target, b['url'].toString(), b['title'].toString(), folder: (b['folder'] ?? '').toString());
+        }
+        final haveR = {for (final r in await GeckoApi.readingList(target)) (r['url'] ?? '').toString()};
+        for (final r in reads) {
+          if (r is Map && !haveR.contains(r['url'].toString())) await GeckoApi.saveReadingItem(target, r['url'].toString(), r['title'].toString());
+        }
       }
-      final haveR = {for (final r in await GeckoApi.readingList(id)) (r['url'] ?? '').toString()};
-      for (final r in (d['reading'] as List? ?? const [])) {
-        if (r is Map && !haveR.contains(r['url'].toString())) await GeckoApi.saveReadingItem(id, r['url'].toString(), r['title'].toString());
+      final people = d['identities'];
+      if (people is List) {
+        for (final who in people) {
+          if (who is! Map) continue;
+          final name = who['name'].toString();
+          var match = _c.identities.where((x) => !x.temporary && x.name == name).toList();
+          if (match.isEmpty) {
+            await GeckoApi.createIdentity(name: name, temporary: false, color: (who['color'] as num?)?.toInt() ?? 0x10B981);
+            await _c.refreshIdentities();
+            match = _c.identities.where((x) => !x.temporary && x.name == name).toList();
+          }
+          if (match.isEmpty || match.first.isLocked) continue;
+          await restoreInto(match.first.id, who['bookmarks'] as List? ?? const [], who['reading'] as List? ?? const []);
+        }
+      } else {
+        await restoreInto(id, d['bookmarks'] as List? ?? const [], d['reading'] as List? ?? const []);
       }
       await _passwords.ensureLoaded();
       for (final p in (d['passwords'] as List? ?? const [])) {
@@ -12353,6 +12508,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       ],
     );
   }
+  Widget _hideable(Widget bar) {
+    final hide = _s.hideBarsOnScroll && _c.scrollingDown.value && !_showHome && !_urlFocus.hasFocus;
+    return AnimatedSize(duration: const Duration(milliseconds: 160), alignment: Alignment.topCenter, child: hide ? const SizedBox(width: double.infinity) : bar);
+  }
   Future<void> _swipeTab(double velocity) async {
     if (_urlFocus.hasFocus || velocity.abs() < 500 || _c.tabs.length < 2) return;
     final i = _c.tabs.indexWhere((x) => x.id == _c.selected?.id);
@@ -12409,6 +12568,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                   unawaited(_submit(heard.trim()));
                 }
               }),
+              ]) : _urlFocus.hasFocus ? Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(tooltip: 'Copy link', visualDensity: VisualDensity.compact, icon: const Icon(Icons.copy, size: 18), onPressed: a == null || a.isLocked ? null : () => unawaited(_copyPageLink())),
+                IconButton(tooltip: 'Share page', visualDensity: VisualDensity.compact, icon: const Icon(Icons.share, size: 18), onPressed: a == null || a.isLocked ? null : () => unawaited(_tabCommand(GeckoApi.sharePage))),
               ]) : IconButton(tooltip: t.loading ? 'Stop loading' : 'Refresh', visualDensity: VisualDensity.compact, icon: Icon(t.loading ? Icons.close : Icons.refresh, size: 19), onPressed: a == null || a.isLocked ? null : () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload)),
               border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none),
               contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
@@ -13520,7 +13682,25 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     try {
       final where = await NativeBridge.vaultSaveToDevice(e.id);
       if (where.isNotEmpty) {
-        _toast('Saved to $where on your phone.');
+        final parts = where.split('\n');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(
+            content: Text('Saved to ${parts[0]} on your phone.'),
+            action: parts.length >= 3
+                ? SnackBarAction(
+                    label: 'Open with',
+                    onPressed: () async {
+                      try {
+                        await NativeBridge.openWith(parts[1], parts[2]);
+                      } catch (_) {
+                        _toast('No app could open this file.');
+                      }
+                    },
+                  )
+                : null,
+          ));
         return;
       }
       final saved = await NativeBridge.vaultExport(e.id);
@@ -13764,6 +13944,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await widget.settings.setFilterCategory(widget.identityId, category, enabled);
     await GeckoApi.refreshFilterConfig(widget.identityId);
   }
+  Future<void> _shareDiagnostics() async {
+    try {
+      await NativeBridge.shareText(await NativeBridge.readDiagnostics());
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not share the diagnostic log: $e')));
+    }
+  }
   Future<void> _copyDiagnostics() async {
     try {
       final log = await NativeBridge.readDiagnostics();
@@ -13918,6 +14105,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
             ]),
           ),
+          SwitchListTile(title: const Text('Hide bars while scrolling'), subtitle: const Text('Gives pages more room. The bars return when you scroll up.'), value: s.hideBarsOnScroll, onChanged: s.setHideBarsOnScroll),
           SwitchListTile(title: const Text('Address bar at the bottom'), subtitle: const Text('Easier to reach with one hand.'), value: s.addressAtBottom, onChanged: s.setAddressAtBottom),
           SwitchListTile(title: const Text('Compact layout'), subtitle: const Text('Reduces spacing on the Home screen.'), value: s.compactMode, onChanged: s.setCompactMode),
           _header('Accessibility — app'),
@@ -14021,6 +14209,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: const Text('Copies recent browser lifecycle and crash events. Does not include webpage URLs or page content.'),
             trailing: const Icon(Icons.copy),
             onTap: _copyDiagnostics,
+          ),
+          ListTile(
+            leading: const Icon(Icons.ios_share),
+            title: const Text('Share diagnostic log'),
+            subtitle: const Text('Sends the same log through any app you choose. It includes where in the code an error happened, never addresses or page content.'),
+            onTap: _shareDiagnostics,
           ),
           _header('Engine hardening (applies after restarting the app)'),
           ListTile(
@@ -15133,7 +15327,7 @@ cat > android/app/proguard-rules.pro <<'GHOSTLEAF_EOF'
 -keep class org.mozilla.thirdparty.** { *; }
 -keepclassmembers class * { @org.mozilla.gecko.annotation.WrapForJNI *; }
 -keep class io.flutter.** { *; }
--keep class com.ghostleaf.** { *; }
+-keep class com.ghostleaf.ghostleaf.MainActivity { *; }
 -keep class com.google.zxing.** { *; }
 -keep class androidx.camera.** { *; }
 -dontwarn org.mozilla.**
