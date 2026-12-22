@@ -1,0 +1,80 @@
+name: Clean up old build artifacts
+
+# Deletes old GitHub Actions artifacts and old workflow runs so storage does not fill up.
+# Put this file at .github/workflows/cleanup-artifacts.yml
+# Run it by hand (Actions tab -> Clean up old build artifacts -> Run workflow) or let it run weekly.
+
+on:
+  schedule:
+    - cron: '30 2 * * 0'   # every Sunday, 02:30 UTC
+  workflow_dispatch:
+    inputs:
+      keep_days:
+        description: 'Delete artifacts and runs older than this many days'
+        default: '7'
+      keep_latest:
+        description: 'Always keep this many newest artifacts, even if older'
+        default: '3'
+      dry_run:
+        description: 'true = only list what would be deleted'
+        default: 'false'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      KEEP_DAYS: ${{ inputs.keep_days || '7' }}
+      KEEP_LATEST: ${{ inputs.keep_latest || '3' }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+    steps:
+      - name: Delete old artifacts
+        run: |
+          set -euo pipefail
+          case "$KEEP_DAYS$KEEP_LATEST" in (*[!0-9]*) echo "Inputs must be whole numbers"; exit 1;; esac
+          cutoff=$(date -u -d "-${KEEP_DAYS} days" +%s)
+          # newest first; skip the newest KEEP_LATEST, delete the rest that are older than the cutoff
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | [.id, .name, .created_at, .size_in_bytes] | @tsv' \
+            | sort -t$'\t' -k3,3r > /tmp/artifacts.tsv
+          total=$(wc -l < /tmp/artifacts.tsv)
+          echo "Found $total artifacts"
+          n=0; deleted=0; freed=0
+          while IFS=$'\t' read -r id name created size; do
+            n=$((n+1))
+            [ "$n" -le "$KEEP_LATEST" ] && continue
+            ts=$(date -u -d "$created" +%s)
+            [ "$ts" -ge "$cutoff" ] && continue
+            echo "Delete artifact $id ($name, $created, $size bytes)"
+            if [ "$DRY_RUN" != "true" ]; then
+              gh api -X DELETE "repos/$REPO/actions/artifacts/$id" >/dev/null || echo "  could not delete $id"
+            fi
+            deleted=$((deleted+1)); freed=$((freed+size))
+          done < /tmp/artifacts.tsv
+          echo "Artifacts deleted: $deleted, about $((freed/1024/1024)) MB freed (dry run: $DRY_RUN)"
+
+      - name: Delete old workflow runs
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "-${KEEP_DAYS} days" +%s)
+          # never touch runs that are still going
+          gh api --paginate "repos/$REPO/actions/runs?per_page=100&status=completed" \
+            --jq '.workflow_runs[] | [.id, .created_at, .name] | @tsv' > /tmp/runs.tsv
+          deleted=0
+          while IFS=$'\t' read -r id created name; do
+            ts=$(date -u -d "$created" +%s)
+            [ "$ts" -ge "$cutoff" ] && continue
+            echo "Delete run $id ($name, $created)"
+            if [ "$DRY_RUN" != "true" ]; then
+              gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null || echo "  could not delete run $id"
+            fi
+            deleted=$((deleted+1))
+          done < /tmp/runs.tsv
+          echo "Runs deleted: $deleted (dry run: $DRY_RUN)"
+        
