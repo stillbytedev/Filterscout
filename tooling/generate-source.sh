@@ -91,6 +91,24 @@ cat > android/app/src/main/AndroidManifest.xml <<'GHOSTLEAF_EOF'
 GHOSTLEAF_EOF
 mkdir -p "$(dirname android/app/src/main/assets/ghostleaf/content.js)"
 cat > android/app/src/main/assets/ghostleaf/content.js <<'GHOSTLEAF_EOF'
+// YouTube: keep playing when the tab is in the background (switching tabs, screen off). The page is told it is still visible.
+(function () {
+  try {
+    if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(location.hostname)) return;
+    var w = window.wrappedJSObject;
+    if (!w || typeof exportFunction !== 'function') return;
+    var d = w.document;
+    var proto = Object.getPrototypeOf(d);
+    Object.defineProperty(d, 'hidden', { configurable: true, get: exportFunction(function () { return false; }, w) });
+    Object.defineProperty(d, 'webkitHidden', { configurable: true, get: exportFunction(function () { return false; }, w) });
+    Object.defineProperty(d, 'visibilityState', { configurable: true, get: exportFunction(function () { return 'visible'; }, w) });
+    Object.defineProperty(d, 'webkitVisibilityState', { configurable: true, get: exportFunction(function () { return 'visible'; }, w) });
+    var swallow = exportFunction(function (e) { e.stopImmediatePropagation(); }, w);
+    d.addEventListener('visibilitychange', swallow, true);
+    w.addEventListener('pagehide', swallow, true);
+    w.addEventListener('blur', swallow, true);
+  } catch (e) { /* page differs; leave as is */ }
+})();
 // YouTube: prefer H.264/AAC streams. They save as plain MP4 and are easy on the battery. (No 1440p/4K, which phones rarely show anyway.)
 (function () {
   try {
@@ -1770,8 +1788,8 @@ cat > android/app/src/main/assets/ghostleaf/resources/blocked.html <<'GHOSTLEAF_
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blocked</title>
 <style>html,body{height:100%;margin:0;background:#0f1412;color:#9aa8a1;font:15px system-ui,sans-serif}
 body{display:flex;align-items:center;justify-content:center;text-align:center}p{margin:6px 0}b{color:#cfe3d8}</style></head>
-<body><div><p><b>Blocked by GhostLeaf</b></p><p id="h"></p></div>
-<script>try{var v=decodeURIComponent(location.hash.slice(1)).split('|');document.getElementById('h').textContent=v[0]+(v[1]?' ('+v[1]+')':'');}catch(e){}</script>
+<body><div><p><b>Blocked by GhostLeaf</b></p><p id="w"></p><p id="h"></p></div>
+<script>try{var v=decodeURIComponent(location.hash.slice(1)).split('|');document.getElementById('h').textContent=v[0]+(v[1]?' ('+v[1]+')':'');if(v[1]==='adult')document.getElementById('w').textContent='Warning: adult content is blocked on this browser.';}catch(e){}</script>
 </body></html>
 GHOSTLEAF_EOF
 cat > android/app/src/main/assets/ghostleaf/resources/googletag.js <<'GHOSTLEAF_EOF'
@@ -2165,6 +2183,15 @@ cat > android/app/src/main/assets/ghostleaf/background.js <<'GHOSTLEAF_EOF'
 const ruleCategories = GHOSTLEAF_RULES_BY_CATEGORY || {};
 const categoryNames = ['advertising', 'analytics', 'social', 'attribution'];
 const tabConfigs = new Map();
+// The last configuration any page of this identity sent. A brand-new tab asks for its first page before any page
+// script exists, so without this the first address typed in a tab would be checked with default settings.
+let lastTabConfig = null;
+function cfgFor(tabId, firstPage) {
+  return tabConfigs.get(tabId) || (firstPage && lastTabConfig) || normalizeTabConfig(null);
+}
+if (typeof browser !== 'undefined' && browser.storage && browser.storage.local && typeof browser.storage.local.get === 'function') {
+  try { browser.storage.local.get('tabcfg').then((r) => { if (r && r.tabcfg && !lastTabConfig) lastTabConfig = normalizeTabConfig(r.tabcfg); }, () => {}); } catch (_) { /* storage unavailable */ }
+}
 function normalizeHost(value) {
   const host = String(value || '').trim().toLowerCase().replace(/\.$/, '');
   if (host.length > 253 || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))+$/.test(host)) return '';
@@ -2182,7 +2209,10 @@ function normalizeTabConfig(input) {
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!message || !sender || !sender.tab || !Number.isInteger(sender.tab.id)) return undefined;
   if (message.cmd === 'ghostleaf-tab-config') {
-    tabConfigs.set(sender.tab.id, normalizeTabConfig(message.config));
+    const norm = normalizeTabConfig(message.config);
+    tabConfigs.set(sender.tab.id, norm);
+    lastTabConfig = norm;
+    try { if (browser.storage && browser.storage.local) browser.storage.local.set({ tabcfg: norm }); } catch (_) { /* keep in memory only */ }
     return Promise.resolve({ ok: true });
   }
   if (message.cmd === 'ghostleaf-stats') return Promise.resolve(statsFor(sender.tab.id));
@@ -2629,7 +2659,7 @@ const SIG_WEAK_PATH = /(?:^|\/)(?:sync|match|events?|log|stats?|metrics?|telemet
 const signalSeen = new Map();
 function learnBySignal(details, host, site, originSite) {
   try {
-    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    const cfg = cfgFor(details.tabId);
     if (!cfg.categories.learned) return;
     if (LEARN_EXEMPT.has(site) || isProtectedHost(host) || learnedSites.has(site) || forgottenSites.has(site)) return;
     if (cfg.allow.some((domain) => hostMatches(host, domain))) return;
@@ -2673,7 +2703,7 @@ function onHeadersSeen(details) {
     if (site === originSite) return;
     const entry = probeEntry(details.tabId, site);
     if (entry) { entry.cookie = true; if (!entry.host) entry.host = host; }
-    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    const cfg = cfgFor(details.tabId);
     if (!cfg.categories.learned) return;
     if (LEARN_EXEMPT.has(site) || isProtectedHost(host) || learnedSites.has(site) || forgottenSites.has(site)) return;
     if (cfg.allow.some((domain) => hostMatches(host, domain))) return;
@@ -2824,14 +2854,43 @@ if (UPDATE_CFG.auto !== false && UPDATE_CFG.url && typeof setTimeout === 'functi
   setTimeout(() => { checkForUpdate(); }, 30000);
   setInterval(() => { checkForUpdate(); }, 12 * 60 * 60 * 1000);
 }
+// Adult keywords, written by hand. Whole words only in searches; for typed addresses a word inside a name also counts.
+const ADULT_WORDS = new Set(['porn', 'porno', 'pornos', 'pornhub', 'xxx', 'xvideos', 'xnxx', 'xhamster', 'hentai', 'nsfw', 'milf', 'nude', 'nudes', 'naked', 'camgirl', 'camgirls', 'onlyfans', 'erotic', 'erotica', 'blowjob', 'handjob', 'creampie', 'orgy', 'bdsm', 'fetish', 'stripper', 'strippers', 'threesome', 'gangbang', 'cumshot', 'redtube', 'youporn', 'brazzers', 'spankbang', 'xxxvideo', 'xxxvideos']);
+const ADULT_SEX_PAIR = new Set(['video', 'videos', 'tube', 'movie', 'movies', 'chat', 'cam', 'cams', 'story', 'stories', 'photos', 'pics', 'images', 'clip', 'clips', 'site', 'sites', 'live', 'girls', 'free', 'hd']);
+const ADULT_HOST_PARTS = ['porn', 'xvideo', 'xnxx', 'xhamster', 'hentai', 'camgirl', 'sexcam', 'livesex', 'sexchat', 'nudes', 'redtube', 'youporn', 'brazzers', 'spankbang', 'onlyfans'];
+const SEARCH_PARAMS = ['q', 'query', 'search_query', 'text', 'wd', 'p', 'keyword', 'keywords', 'search', 'k', 'term'];
+function adultWordsHit(text) {
+  const words = String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    if (ADULT_WORDS.has(words[i])) return true;
+    if ((words[i] === 'sex' || words[i] === 'sexy') && ((words[i + 1] && ADULT_SEX_PAIR.has(words[i + 1])) || (words[i - 1] && ADULT_SEX_PAIR.has(words[i - 1])))) return true;
+  }
+  return false;
+}
+function adultKeywordHit(parsed, host) {
+  try {
+    if (!/^https?:$/.test(parsed.protocol)) return false;
+    const name = host.replace(/^www\./, '');
+    for (const part of ADULT_HOST_PARTS) if (name.includes(part)) return true;
+    if (/(^|[.-])xxx([.-]|$)/.test(name) || /\.(xxx|porn|adult|sex)$/.test(name)) return true;
+    for (const key of SEARCH_PARAMS) {
+      const value = parsed.searchParams.get(key);
+      if (value && value.length < 300 && adultWordsHit(value)) return true;
+    }
+    const segments = decodeURIComponent(parsed.pathname).split('/');
+    if (/search|results|find|s$/i.test(segments[1] || '') && segments[2] && adultWordsHit(segments.slice(2).join(' '))) return true;
+    return false;
+  } catch (_) { return false; }
+}
 function blockCategoryFor(details) {
   try {
     const parsed = new URL(details.url);
     const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    const cfg = cfgFor(details.tabId, details.type === 'main_frame');
     if (cfg.block.some((domain) => hostMatches(host, domain))) return 'custom';
     if (cfg.allow.some((domain) => hostMatches(host, domain))) return '';
     const labels = host.split('.');
+    if (cfg.categories.adult && details.type === 'main_frame' && adultKeywordHit(parsed, host)) return 'adult';
     if (cfg.categories.adult && ADULT_HOSTS.size > 0) {
       for (let k = 0; k < labels.length - 1; k++) if (ADULT_HOSTS.has(labels.slice(k).join('.'))) return 'adult';
     }
@@ -3010,7 +3069,7 @@ function isTrackingParam(name) {
 function cleanTrackingUrl(details) {
   try {
     if ((details.type !== 'main_frame' && details.type !== 'sub_frame') || (details.method && details.method !== 'GET')) return '';
-    const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+    const cfg = cfgFor(details.tabId);
     if (cfg.categories.attribution === false) return '';
     const parsed = new URL(details.url);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
@@ -3061,7 +3120,7 @@ browser.webRequest.onBeforeRequest.addListener(
     noteProbe(details, category);
     if (!category) {
       if (isYoutubePlayerData(details)) {
-        const cfg = tabConfigs.get(details.tabId) || normalizeTabConfig(null);
+        const cfg = cfgFor(details.tabId);
         const host = hostOfUrl(details.url);
         if (cfg.categories.advertising && !cfg.allow.some((domain) => hostMatches(host, domain))) rewriteYoutubePlayerData(details);
       }
@@ -6357,6 +6416,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
                 tab.fullscreen = fullScreen
                 (activity as? MainActivity)?.videoFullscreen = fullScreen
+                setVideoOrientation(fullScreen)
                 EventHub.emit("fullscreen", mapOf("identityId" to tab.identityId, "tabId" to tab.id, "on" to fullScreen))
             }
             override fun onCrash(session: GeckoSession) {
@@ -6601,11 +6661,19 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
     fun setPageZoom(percent: Int) {
         try { GeckoHost.peek()?.settings?.fontSizeFactor = percent.coerceIn(50, 200) / 100f } catch (e: Exception) { }
     }
+    /** Full-screen video turns the screen sideways (following the sensor); leaving it gives control back to the device. */
+    private fun setVideoOrientation(on: Boolean) {
+        try {
+            activity?.requestedOrientation = if (on) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } catch (_: Exception) { }
+    }
     fun exitFullscreen(identityId: String, tabId: String) {
         val t = owned(identityId, tabId)
         try { t.session?.exitFullScreen() } catch (e: Exception) { }
         t.fullscreen = false
         (activity as? MainActivity)?.videoFullscreen = false
+        setVideoOrientation(false)
         EventHub.emit("fullscreen", mapOf("identityId" to identityId, "tabId" to tabId, "on" to false))
     }
     /** Opens a link that belongs to another app (UPI payments, app deep links, intent links) after the user agrees. */
@@ -12250,8 +12318,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (a.isLocked) return IdentityLockedView(key: ValueKey<String>('lock-${a.id}'), controller: _c, identity: a);
     if (_showHome) return _homeDashboard(a, t);
     if (t == null) return const Center(child: CircularProgressIndicator());
-    return GeckoSurface(identityId: a.id, tabId: t.id);
+    final key = _surfaceKeys.putIfAbsent('${a.id}/${t.id}', () => GlobalKey(debugLabel: 'surface-${t.id}'));
+    return KeyedSubtree(key: key, child: GeckoSurface(identityId: a.id, tabId: t.id));
   }
+  // One key per tab so the web view moves between the normal and full-screen layouts instead of being rebuilt (a rebuild stops the video).
+  final Map<String, GlobalKey> _surfaceKeys = <String, GlobalKey>{};
   Future<String?> _askBackupPassword(String title, {bool confirm = false}) async {
     final a = TextEditingController();
     final b = TextEditingController();
