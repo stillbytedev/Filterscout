@@ -326,7 +326,12 @@ jobs:
           mh({ cmd: 'ghostleaf-tab-config', config: { categories: { adult: true } } }, { tab: { id: 22 } });
           assert.equal(tabHit(22, 'https://www.pornhub.com/', 'main_frame'), true, 'adult site page blocked when enabled');
           assert.equal(tabHit(22, 'https://cdn.xvideos.com/a.js', 'script'), true, 'adult subdomain blocked when enabled');
-          assert.equal(tabHit(22, 'https://notpornhub.com/', 'main_frame'), false, 'adult suffix match respects label boundary');
+          assert.equal(tabHit(22, 'https://notpornhub.com/', 'main_frame'), true, 'adult word inside a typed address is blocked');
+          assert.equal(tabHit(22, 'https://www.google.com/search?q=porn+videos', 'main_frame'), true, 'adult keyword search blocked');
+          assert.equal(tabHit(22, 'https://www.google.com/search?q=sex+education+lesson', 'main_frame'), false, 'ordinary search with the word sex is allowed');
+          assert.equal(tabHit(22, 'https://example.com/', 'main_frame'), false, 'ordinary page is allowed');
+          mh({ cmd: 'ghostleaf-tab-config', config: { categories: { adult: false } } }, { tab: { id: 23 } });
+          assert.equal(tabHit(23, 'https://www.google.com/search?q=porn', 'main_frame'), false, 'keyword blocking is off when adult is off');
           assert.equal(tabHit(22, 'https://en.wikipedia.org/wiki/Pornography', 'main_frame'), false, 'encyclopedia stays reachable with adult blocking on');
           const adultList = fs.readFileSync('tooling/ghostleaf-adult.txt', 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('!'));
           for (const d of dnb) for (const a of adultList) assert.ok(a !== d && !a.endsWith('.' + d) && !d.endsWith('.' + a), 'adult list must not contain protected site ' + d);
