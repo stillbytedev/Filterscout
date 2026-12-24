@@ -4156,6 +4156,25 @@ val maximum = bool("maximumSecurity", false)
             .queryParameterStrippingEnabled(true)
             .queryParameterStrippingPrivateBrowsingEnabled(true)
             .safeBrowsing(if (safeBrowsing) ContentBlocking.SafeBrowsing.DEFAULT else ContentBlocking.SafeBrowsing.NONE)
+            .apply {
+                // The key file is written by the build workflow from the SAFE_BROWSING_API_KEY secret.
+                val key = try { app.assets.open("safebrowsing.key").bufferedReader().use { it.readText().trim() } } catch (_: Exception) { "" }
+                if (key.isNotEmpty()) {
+                    val v4 = "https://safebrowsing.googleapis.com/v4"
+                    val v4Query = "?\$ct=application/x-protobuf&key=$key&\$httpMethod=POST"
+                    val v5 = "https://safebrowsing.googleapis.com/v5"
+                    safeBrowsingProviders(
+                        ContentBlocking.SafeBrowsingProvider.from(ContentBlocking.GOOGLE_SAFE_BROWSING_PROVIDER)
+                            .updateUrl("$v4/threatListUpdates:fetch$v4Query")
+                            .getHashUrl("$v4/fullHashes:find$v4Query")
+                            .build(),
+                        ContentBlocking.SafeBrowsingProvider.from(ContentBlocking.GOOGLE_SAFE_BROWSING_V5_PROVIDER)
+                            .updateUrl("$v5/hashLists:batchGet?key=$key")
+                            .getHashUrl("$v5/hashes:search?key=$key")
+                            .build(),
+                    )
+                }
+            }
             .build()
         val b = GeckoRuntimeSettings.Builder()
             .contentBlocking(cb)
@@ -4817,6 +4836,8 @@ class IdentityManager(private val ctx: Context, val db: IdentityDb, val keys: Ke
         for (i in map.values.toList()) {
             if (i.temporary) continue
             if (i.lockMethod == "none") {
+                // Without a screen lock a "device" lock could never be opened again.
+                if (!BiometricLock.credentialAvailable(ctx)) continue
                 i.lockMethod = "device"
                 i.autoLock = true
                 i.lockSeconds = 0
@@ -5964,6 +5985,7 @@ class TabRecord(val id: String, val identityId: String) {
     var dirty = false
     /** One exact URL approved by the user after the phishing interstitial; consumed once. */
     var approvedOnceUrl: String? = null
+    var lastTapAt = 0L
     var fullscreen = false
     var lastAppPrompt = 0L
     val waiting = HashMap<String, (Map<String, Any?>) -> Unit>()
@@ -6065,9 +6087,9 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         val prefs = ctx.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         return JSONObject()
             .put("cmd", "accessibility")
-            .put("textScale", prefs.getInt("flutter.webTextScale", 100))
-            .put("textColor", prefs.getInt("flutter.webTextColor", 0))
-            .put("backgroundColor", prefs.getInt("flutter.webBackgroundColor", 0))
+            .put("textScale", ((prefs.all["flutter.webTextScale"] as? Number)?.toInt() ?: 100))
+            .put("textColor", ((prefs.all["flutter.webTextColor"] as? Number)?.toInt() ?: 0))
+            .put("backgroundColor", ((prefs.all["flutter.webBackgroundColor"] as? Number)?.toInt() ?: 0))
             .put("highContrast", prefs.getBoolean("flutter.webHighContrast", false))
             .put("forceDark", prefs.getBoolean("flutter.webForceDark", false))
     }
@@ -6218,6 +6240,8 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny>? {
                 val p = try { Uri.parse(request.uri) } catch (e: Exception) { null }
                 val scheme = p?.scheme?.lowercase() ?: ""
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (request.hasUserGesture) tab.lastTapAt = now
                 if (request.hasUserGesture && (scheme == "mailto" || scheme == "tel" || scheme == "sms")) {
                     // Hand these to the system mail, phone or messages app, like Chrome and Brave do.
                     launchExternal(request.uri)
@@ -6225,7 +6249,17 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 }
                 if (scheme in APP_LINK_SCHEMES && !GeckoHost.flag(ctx, "bankingOnlyMode", false)) {
                     // UPI, app links and intent links: ask first, then hand over to the app that handles them.
-                    openApp(tab, request.uri)
+                    // Only shortly after a tap: payment pages often redirect a few seconds later.
+                    if (tab.lastTapAt > 0L && now - tab.lastTapAt < 10_000L) {
+                        openApp(tab, request.uri, request.triggerUri)
+                    } else {
+                        EventHub.emit("blockedNavigation", mapOf(
+                            "identityId" to tab.identityId, "tabId" to tab.id, "scheme" to scheme,
+                            "reason" to "Blocked a page from opening another app without a tap",
+                            "from" to (Uri.parse(tab.url).host ?: ""), "to" to "", "url" to request.uri,
+                            "redirect" to false,
+                        ))
+                    }
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
                 var ok = scheme == "https" || request.uri == "about:blank" || scheme == "blob"
@@ -6281,6 +6315,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                 val cs = newSession(i, child)
                 wire(child, cs, i)
                 child.session = cs
+                child.lastTapAt = tab.lastTapAt
                 tabs[child.id] = child
                 selected[tab.identityId] = child.id
                 Io.main.post { attachExtension(child); changedList(tab.identityId) }
@@ -6677,7 +6712,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
         EventHub.emit("fullscreen", mapOf("identityId" to identityId, "tabId" to tabId, "on" to false))
     }
     /** Opens a link that belongs to another app (UPI payments, app deep links, intent links) after the user agrees. */
-    private fun openApp(tab: TabRecord, uri: String) {
+    private fun openApp(tab: TabRecord, uri: String, source: String?) {
         val act = activity ?: return
         val now = System.currentTimeMillis()
         if (now - tab.lastAppPrompt < 3000) return
@@ -6697,7 +6732,7 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
             }
         } catch (e: Exception) { null }
         if (intent == null) return
-        val site = try { Uri.parse(tab.url).host ?: "this page" } catch (e: Exception) { "this page" }
+        val site = try { Uri.parse(source ?: tab.url).host ?: "this page" } catch (e: Exception) { "this page" }
         val what = when (scheme) {
             "upi", "tez", "gpay", "phonepe", "paytmmp", "bhim" -> "a payment app"
             "market" -> "the Play Store"
@@ -6714,8 +6749,9 @@ class TabManager(private val ctx: Context, private val ids: IdentityManager, pri
                         act.startActivity(intent)
                     } catch (e: Exception) {
                         val fb = fallback
-                        if (fb != null && fb.startsWith("https://")) navigate(tab.identityId, tab.id, fb)
-                        else android.widget.Toast.makeText(act, "No app can open this link", android.widget.Toast.LENGTH_SHORT).show()
+                        val opened = fb != null && fb.startsWith("https://") &&
+                            runCatching { navigate(tab.identityId, tab.id, fb) }.isSuccess
+                        if (!opened) android.widget.Toast.makeText(act, "No app can open this link", android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
                 .setNegativeButton("Cancel", null)
@@ -7830,11 +7866,8 @@ class VaultManager(private val ctx: Context) {
     }
     fun blobGet(name: String): String = synchronized(lock) {
         val f = File(dir, blobName(name) + ".blob")
-        if (!f.exists()) "" else try {
-            String(unseal(f.readBytes(), ("blob:" + name).toByteArray()), Charsets.UTF_8)
-        } catch (e: Exception) {
-            ""
-        }
+        // A file that exists but cannot be read is an error, never "empty": empty would get saved over it.
+        if (!f.exists()) "" else String(unseal(f.readBytes(), ("blob:" + name).toByteArray()), Charsets.UTF_8)
     }
     fun blobPut(name: String, json: String) {
         synchronized(lock) {
@@ -8684,6 +8717,14 @@ class DownloadManager extends ChangeNotifier {
     }
   }
   void resume(DownloadTask t) {
+    // "With login" downloads belong to the browser engine: refetching them here would skip cookies and Tor.
+    if (t.sessionToken != null) return;
+    if (settings.useTor) {
+      t.state = DownloadState.failed;
+      t.error = 'Direct downloads are off in Tor mode.';
+      _changed();
+      return;
+    }
     if (t.state == DownloadState.paused || t.state == DownloadState.failed) {
       t.autoRetries = 0;
       t.state = DownloadState.queued;
@@ -10159,18 +10200,16 @@ class PasswordStore extends ChangeNotifier {
     final s = await NativeBridge.blobGet('passwords');
     items.clear();
     if (s.isNotEmpty) {
-      try {
-        for (final e in jsonDecode(s) as List<dynamic>) {
-          final m = e as Map<String, dynamic>;
-          items.add(PasswordEntry(
-            id: m['id'].toString(),
-            site: m['site'].toString(),
-            user: m['user'].toString(),
-            password: m['password'].toString(),
-            note: (m['note'] ?? '').toString(),
-          ));
-        }
-      } catch (_) {
+      // Damaged data throws, so the store stays unloaded and nothing overwrites it.
+      for (final e in jsonDecode(s) as List<dynamic>) {
+        final m = e as Map<String, dynamic>;
+        items.add(PasswordEntry(
+          id: m['id'].toString(),
+          site: m['site'].toString(),
+          user: m['user'].toString(),
+          password: m['password'].toString(),
+          note: (m['note'] ?? '').toString(),
+        ));
       }
     }
     _loaded = true;
@@ -10184,6 +10223,7 @@ class PasswordStore extends ChangeNotifier {
         ]),
       );
   Future<void> upsert(PasswordEntry e) async {
+    await ensureLoaded();
     final i = items.indexWhere((x) => x.id == e.id);
     if (i >= 0) {
       items[i] = e;
@@ -10194,13 +10234,14 @@ class PasswordStore extends ChangeNotifier {
     await _save();
   }
   Future<void> remove(PasswordEntry e) async {
+    await ensureLoaded();
     items.removeWhere((x) => x.id == e.id);
     notifyListeners();
     await _save();
   }
   Future<void> clearAll() async {
-    await ensureLoaded();
     items.clear();
+    _loaded = true;
     notifyListeners();
     await _save();
   }
@@ -10217,11 +10258,7 @@ class OfflineArticles {
   static Future<Map<String, dynamic>> _all() async {
     final raw = await NativeBridge.blobGet('offline');
     if (raw.isEmpty) return <String, dynamic>{};
-    try {
-      final d = jsonDecode(raw);
-      if (d is Map) return Map<String, dynamic>.from(d);
-    } catch (_) {/* damaged: start again */}
-    return <String, dynamic>{};
+    return Map<String, dynamic>.from(jsonDecode(raw) as Map);
   }
   static Future<void> save(String identityId, String url, String title, List<List<String>> blocks) async {
     final all = await _all();
@@ -11320,7 +11357,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   Future<void> _clearBrowsingData() async {
     final id = _c.activeId;
     if (id == null) return;
-    await _passwords.ensureLoaded();
+    try {
+      await _passwords.ensureLoaded();
+    } catch (_) {/* unreadable passwords must not block clearing other data */}
     var history = true;
     var site = true;
     var cache = true;
@@ -13880,7 +13919,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
           Row(mainAxisAlignment: MainAxisAlignment.end, children: [
             if (t.state == DownloadState.running || t.state == DownloadState.queued)
               IconButton(tooltip: 'Pause', icon: const Icon(Icons.pause), onPressed: () => m.pause(t)),
-            if (t.state == DownloadState.paused || t.state == DownloadState.failed)
+            if (t.sessionToken == null && (t.state == DownloadState.paused || t.state == DownloadState.failed))
               IconButton(tooltip: 'Resume / retry', icon: const Icon(Icons.play_arrow), onPressed: () => m.resume(t)),
             if (t.state != DownloadState.done && t.state != DownloadState.canceled && t.state != DownloadState.finishing)
               IconButton(tooltip: 'Cancel', icon: const Icon(Icons.close), onPressed: () => m.cancel(t)),
@@ -14964,7 +15003,9 @@ class _PasswordsScreenState extends State<PasswordsScreen> {
   @override
   void initState() {
     super.initState();
-    unawaited(widget.store.ensureLoaded());
+    unawaited(widget.store.ensureLoaded().catchError((Object _) {
+      if (mounted) _toast('Saved passwords could not be read. Nothing was changed.');
+    }));
   }
   void _toast(String m) {
     if (!mounted) return;
