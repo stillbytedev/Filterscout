@@ -9638,6 +9638,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'download_manager.dart';
 import 'gecko_api.dart';
+import 'secure_stores.dart';
 import 'settings_store.dart';
 String? homeNavigationTabId({required String? selectedTabId, required String? startupTabId, required Iterable<String> tabIds}) {
   final existing = tabIds.toSet();
@@ -9831,6 +9832,11 @@ class IdentityController extends ChangeNotifier {
   }
   Future<void> _afterRemoval(String id) async {
     downloads.dropIdentity(id);
+    try {
+      await OfflineArticles.removeIdentity(id);
+    } catch (_) {
+      toast.value = 'Saved offline pages could not be erased';
+    }
     identities = await GeckoApi.listIdentities();
     if (activeId == id) {
       activeId = null;
@@ -10255,12 +10261,20 @@ class PasswordStore extends ChangeNotifier {
 /// Article text saved with Reading List items so they can be read without a connection. Stored in the encrypted blob store.
 class OfflineArticles {
   static const int _max = 40;
+  static Future<void> _queue = Future<void>.value();
+
+  /// Every change reads then rewrites one blob, so changes run one at a time.
+  static Future<void> _locked(Future<void> Function() change) {
+    final next = _queue.then((_) => change());
+    _queue = next.catchError((Object _) {});
+    return next;
+  }
   static Future<Map<String, dynamic>> _all() async {
     final raw = await NativeBridge.blobGet('offline');
     if (raw.isEmpty) return <String, dynamic>{};
     return Map<String, dynamic>.from(jsonDecode(raw) as Map);
   }
-  static Future<void> save(String identityId, String url, String title, List<List<String>> blocks) async {
+  static Future<void> save(String identityId, String url, String title, List<List<String>> blocks) => _locked(() async {
     final all = await _all();
     final key = '$identityId|$url';
     all.remove(key);
@@ -10269,7 +10283,7 @@ class OfflineArticles {
       all.remove(all.keys.first);
     }
     await NativeBridge.blobPut('offline', jsonEncode(all));
-  }
+  });
   static Future<Set<String>> urls(String identityId) async {
     final all = await _all();
     final prefix = '$identityId|';
@@ -10279,11 +10293,23 @@ class OfflineArticles {
     final v = (await _all())['$identityId|$url'];
     return v is Map ? Map<String, dynamic>.from(v) : null;
   }
-  static Future<void> remove(String identityId, String url) async {
+  static Future<void> remove(String identityId, String url) => _locked(() async {
     final all = await _all();
     if (all.remove('$identityId|$url') != null) await NativeBridge.blobPut('offline', jsonEncode(all));
-  }
+  });
+
+  static Future<void> removeIdentity(String identityId) => _locked(() async {
+    final all = await _all();
+    final prefix = '$identityId|';
+    final before = all.length;
+    all.removeWhere((k, _) => k.startsWith(prefix));
+    if (all.length != before) await NativeBridge.blobPut('offline', jsonEncode(all));
+  });
+
+  /// Writes without reading first, so a damaged file is replaced too.
+  static Future<void> clearAll() => _locked(() => NativeBridge.blobPut('offline', '{}'));
 }
+
 String generatePassword({int length = 20}) {
   const chars = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#\$%^&*-_=+?';
   final r = math.Random.secure();
@@ -12173,8 +12199,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         _toast('Quick Panic cancelled: device authentication was not completed.');
         return;
       }
+      try {
+        await _downloads.cancelAll();
+      } catch (_) {}
       await GeckoApi.panic('quick', wipeVault: _s.panicWipesVault);
-      await _downloads.cancelAll();
       _stats.bump(wipe: 1);
       await _c.refreshIdentities();
       final current = _c.activeId;
@@ -12784,6 +12812,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import '../services/gecko_api.dart';
 import '../services/identity_controller.dart';
+import '../services/secure_stores.dart';
 import '../services/settings_store.dart';
 import 'screens.dart';
 const Map<String, IconData> kIdentityIcons = {
@@ -12955,6 +12984,7 @@ Future<void> _confirmData(BuildContext context, IdentityController c, IdentityIn
   }
   try {
     await GeckoApi.clearData(i.id, confirm: typed);
+    await OfflineArticles.removeIdentity(i.id);
     if (i.id == c.activeId) await c.loadTabs();
     if (context.mounted) _say(context, 'Data cleared');
   } catch (e) {
@@ -13526,8 +13556,10 @@ class _SecurityCenterScreenState extends State<SecurityCenterScreen> {
         _say(context, 'Quick Panic cancelled: device authentication was not completed.');
         return;
       }
+      try {
+        await widget.controller.downloads.cancelAll();
+      } catch (_) {}
       await GeckoApi.panic('quick', wipeVault: widget.settings.panicWipesVault);
-      await widget.controller.downloads.cancelAll();
       await widget.controller.refreshIdentities();
       await widget.controller.loadTabs();
       unawaited(_load());
@@ -13542,7 +13574,15 @@ class _SecurityCenterScreenState extends State<SecurityCenterScreen> {
         : 'Deletes every identity, including permanent ones, with all their logins, tabs, bookmarks and history. This cannot be undone.', 'WIPE EVERYTHING');
     if (typed == null) return;
     try {
+      try {
+        await widget.controller.downloads.cancelAll();
+      } catch (_) {}
       await GeckoApi.panic('everything', confirm: typed, wipeVault: widget.settings.panicWipesVault);
+      try {
+        await OfflineArticles.clearAll();
+      } catch (_) {
+        if (mounted) _say(context, 'Saved offline pages could not be erased');
+      }
       await widget.controller.start();
       if (mounted) Navigator.pop(context);
     } catch (e) {
