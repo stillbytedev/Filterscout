@@ -103,13 +103,14 @@ jobs:
           props.write_text(text)
           PYTOOL
       - name: Generate GhostLeaf source and hardened Android config
+        id: generate
         shell: bash
         run: |
           set -euo pipefail
           test -f tooling/generate-source.sh || { echo '::error::tooling/generate-source.sh is missing from the repository'; exit 1; }
           echo "generate-source.sh: $(wc -c < tooling/generate-source.sh) bytes, $(wc -l < tooling/generate-source.sh) lines"
           tail -n 1 tooling/generate-source.sh | grep -qx '# end of generate-source.sh' || {
-            echo '::error::tooling/generate-source.sh is truncated or an old copy. Re-upload the full latest file (about 470 KB, last line "# end of generate-source.sh").'
+            echo '::error::tooling/generate-source.sh is truncated or an old copy. Re-upload the full latest file (about 710 KB, last line "# end of generate-source.sh").'
             exit 1
           }
           bash tooling/generate-source.sh
@@ -932,6 +933,33 @@ jobs:
           --obfuscate --split-debug-info=build/symbols
           --build-name="${{ steps.ver.outputs.name }}" --build-number="${{ steps.ver.outputs.number }}"
           --dart-define=EXPECTED_CERT_SHA256="${{ vars.RELEASE_CERT_SHA256 }}"
+      - name: List Android libraries for the security check
+        working-directory: android
+        run: |
+          set -euo pipefail
+          ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon -q > "$RUNNER_TEMP/deps.txt"
+          python3 - <<'PYDEPS'
+          import os, re
+          from pathlib import Path
+          line = re.compile(r'--- ([^\s:]+):([^\s:]+)(?::(\{[^}]*\}|[^\s]+))?(?: -> ([^\s]+))?')
+          found = set()
+          for row in Path(os.environ['RUNNER_TEMP'], 'deps.txt').read_text().splitlines():
+              m = line.search(row)
+              if not m:
+                  continue
+              group, name, version, moved = m.groups()
+              if moved and ':' in moved:
+                  group, name, version = moved.split(':')[:3]
+              elif moved:
+                  version = moved
+              if version and not version.startswith('{'):
+                  found.add(f'{group}:{name}:{version}=releaseRuntimeClasspath')
+          if not found:
+              raise SystemExit('No Android libraries were listed')
+          Path('../security-deps').mkdir(exist_ok=True)
+          Path('../security-deps/gradle.lockfile').write_text('\n'.join(sorted(found)) + '\n')
+          print(f'{len(found)} Android libraries listed')
+          PYDEPS
       - name: Collect pre-sign APKs
         run: |
           mkdir -p unsigned
@@ -959,6 +987,204 @@ jobs:
           name: debug-symbols
           path: build/symbols/
           retention-days: 30
+      - name: Save generated source for the security check
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scan-source
+          path: |
+            lib/
+            android/
+            security-deps/
+            pubspec.yaml
+            pubspec.lock
+            !android/app/src/main/assets/safebrowsing.key
+            !android/local.properties
+            !android/**/build/**
+            !android/**/*.jks
+            !android/key.properties
+          retention-days: 7
+  # Semgrep, MobSF and Trivy. A red result means: a guard failed, a scanner could not run,
+  # or a CRITICAL vulnerability or exposed secret was found. It also blocks publishing a release.
+  security-scan:
+    needs: build
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: Get the generated source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: scan-source, path: . }
+      - name: Source guards
+        run: |
+          python3 - <<'PYGUARD'
+          from pathlib import Path
+          import re
+          failed = []
+          def check(ok, message):
+              print(('PASS ' if ok else 'FAIL ') + message)
+              if not ok:
+                  failed.append(message)
+          check(not Path('android/app/src/main/assets/safebrowsing.key').exists(), 'No Safe Browsing key file in the repository')
+          manifest = Path('android/app/src/main/AndroidManifest.xml').read_text(encoding='utf-8')
+          check('android:allowBackup="false"' in manifest, 'Android backup is off')
+          check('android:usesCleartextTraffic="false"' in manifest, 'Cleartext traffic is off')
+          check('android:debuggable' not in manifest, 'App is not marked debuggable')
+          check(manifest.count('android:exported="true"') == 1, 'Only the main screen is exported')
+          host = Path('android/app/src/main/kotlin/com/ghostleaf/ghostleaf/GeckoHost.kt').read_text(encoding='utf-8')
+          check('.remoteDebuggingEnabled(false)' in host, 'Remote debugging is off')
+          dart = {p.name: p.read_text(encoding='utf-8') for p in Path('lib').rglob('*.dart')}
+          panics = 0
+          for name, text in dart.items():
+              for call in re.finditer(r"await GeckoApi\.panic\('", text):
+                  panics += 1
+                  body = text[text.rfind('Future<void> _', 0, call.start()):call.start()]
+                  check('downloads.cancelAll()' in body or '_downloads.cancelAll()' in body,
+                        f'{name}: downloads stop before panic #{panics}')
+          check(panics == 3, f'All three panic buttons were checked (found {panics})')
+          check('OfflineArticles.clearAll()' in dart.get('identity_screens.dart', ''), 'Erase everything removes offline pages')
+          check('OfflineArticles.removeIdentity(' in dart.get('identity_controller.dart', ''), 'Deleting an identity removes its offline pages')
+          if failed:
+              raise SystemExit(f'{len(failed)} source guard(s) failed')
+          PYGUARD
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
+        with: { python-version: '3.12' }
+      - name: Install pinned scanners
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install --disable-pip-version-check semgrep==1.172.0 mobsfscan==1.2.0
+          mkdir -p reports
+      - name: Semgrep
+        if: ${{ !cancelled() }}
+        run: |
+          semgrep scan --metrics=off --no-git-ignore --exclude reports \
+            --config p/kotlin --config p/java --config p/owasp-top-ten \
+            --sarif --output reports/semgrep.sarif
+      - name: MobSF source scan
+        if: ${{ !cancelled() }}
+        run: mobsfscan android lib --sarif --output reports/mobsfscan.sarif --no-fail
+      - name: Trivy vulnerabilities and secrets
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH,MEDIUM
+          format: sarif
+          output: reports/trivy.sarif
+          exit-code: '0'
+          skip-dirs: reports
+      - name: Get the built APKs
+        if: ${{ !cancelled() && needs.build.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: pre-sign-apks, path: '${{ runner.temp }}/apks' }
+      - name: MobSF APK scan
+        if: ${{ !cancelled() && needs.build.result == 'success' }}
+        env:
+          HAS_PRIVATE_KEY: ${{ secrets.SAFE_BROWSING_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          apk="$(find "$RUNNER_TEMP/apks" -name '*arm64-v8a*.apk' -print -quit)"
+          test -n "$apk" || { echo '::error::No arm64 APK to scan'; exit 1; }
+          sha256sum "$apk" | sed "s|$RUNNER_TEMP/apks/||" > reports/apk-sha256.txt
+          key="$(openssl rand -hex 32)"
+          docker run --detach --rm --name mobsf --publish 127.0.0.1:8000:8000 \
+            --env "MOBSF_API_KEY=$key" opensecurity/mobile-security-framework-mobsf:v4.7.1
+          trap 'docker stop mobsf >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8000/api_docs >/dev/null; then ready=1; break; fi
+            sleep 5
+          done
+          [ "$ready" = 1 ] || { docker logs mobsf; exit 1; }
+          api() { curl --fail --silent --show-error --max-time 1200 -H "Authorization: $key" "$@"; }
+          hash="$(api -F "file=@$apk" http://127.0.0.1:8000/api/v1/upload | jq -er .hash)"
+          api -d "hash=$hash" http://127.0.0.1:8000/api/v1/scan >/dev/null
+          api -d "hash=$hash" http://127.0.0.1:8000/api/v1/report_json -o reports/mobsf-apk.json
+          # A PDF cannot be searched and blanked, so it is only made when there is no private key.
+          if [ "$HAS_PRIVATE_KEY" != 'true' ]; then
+            api -d "hash=$hash" http://127.0.0.1:8000/api/v1/download_pdf -o reports/mobsf-apk.pdf
+          fi
+      - name: Blank the Safe Browsing key in reports
+        id: redact
+        if: ${{ !cancelled() }}
+        env:
+          SAFE_BROWSING_API_KEY: ${{ secrets.SAFE_BROWSING_API_KEY }}
+        run: |
+          python3 - <<'PYREDACT'
+          import os
+          from pathlib import Path
+          key = os.environ.get('SAFE_BROWSING_API_KEY', '').strip().encode()
+          if key:
+              for path in Path('reports').rglob('*'):
+                  if path.is_file():
+                      data = path.read_bytes()
+                      if key in data:
+                          path.write_bytes(data.replace(key, b'REDACTED'))
+                          print(f'Blanked the key in {path.name}')
+          PYREDACT
+      - name: Show results on the run page
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PYSUM' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          print('## GhostLeaf security check')
+          print('| Scanner | Findings |')
+          print('|---|---|')
+          for name, f in (('Semgrep', 'semgrep.sarif'), ('MobSF source', 'mobsfscan.sarif'), ('Trivy', 'trivy.sarif')):
+              try:
+                  n = sum(len(r.get('results', [])) for r in json.loads(Path('reports', f).read_text())['runs'])
+              except Exception:
+                  n = 'did not run'
+              print(f'| {name} | {n} |')
+          print(f"| MobSF APK | {'report saved' if Path('reports/mobsf-apk.json').is_file() else 'did not run'} |")
+          PYSUM
+      - name: Send Semgrep findings to Code Scanning
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@0d579ffd059c29b07949a3cce3983f0780820c98 # v4.32.6
+        with: { sarif_file: reports/semgrep.sarif, category: ghostleaf-semgrep }
+      - name: Send MobSF findings to Code Scanning
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@0d579ffd059c29b07949a3cce3983f0780820c98 # v4.32.6
+        with: { sarif_file: reports/mobsfscan.sarif, category: ghostleaf-mobsfscan }
+      - name: Send Trivy findings to Code Scanning
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@0d579ffd059c29b07949a3cce3983f0780820c98 # v4.32.6
+        with: { sarif_file: reports/trivy.sarif, category: ghostleaf-trivy }
+      - name: Keep all reports
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: GhostLeaf-Full-Security-Audit
+          path: |
+            reports/
+            security-deps/gradle.lockfile
+            pubspec.lock
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Fail on critical vulnerabilities or exposed secrets
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL
+          format: table
+          output: ''
+          exit-code: '1'
+          skip-dirs: reports
   record-engine:
     needs: build
     if: github.ref == 'refs/heads/main'
@@ -1054,7 +1280,7 @@ jobs:
           path: dist/
           retention-days: 30
   publish:
-    needs: sign-release
+    needs: [sign-release, security-scan]
     if: startsWith(github.ref, 'refs/tags/v') && needs.sign-release.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
